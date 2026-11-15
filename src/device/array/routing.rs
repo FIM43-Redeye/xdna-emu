@@ -1,6 +1,7 @@
 //! Stream switch routing, cascade routing, and inter-tile data movement.
 
 use super::*;
+use super::quiet_hold::Crossing;
 use xdna_archspec::aie2::stream_switch::{compute, mem_tile, shim};
 use xdna_archspec::aie2::SHIM_ROW;
 use crate::device::stream_switch::PortType;
@@ -30,106 +31,27 @@ impl fmt::Display for Mm2sRouteDesc {
 impl TileArray {
     /// Step all per-tile stream switches, applying module-gate checks.
     ///
-    /// This handles intra-tile routing: forwarding data from input (slave) ports
-    /// to output (master) ports within each tile based on configured local routes.
-    /// This is necessary for pass-through routing where data enters a tile from
-    /// one direction and exits to another.
+    /// This moves the words inside each tile's switch one cycle on (`StreamSwitch::step`): its
+    /// ports' register slices, its FIFOs and its crossbar. A switch whose column or module clock
+    /// is gated (column gate, MCC bit 0) moves nothing. The adaptive gate holds nothing inside a
+    /// switch: its one-cycle hold is at the switch's port boundaries (`quiet_hold`).
     ///
-    /// Tiles whose StreamSwitch module is clock-gated (column gate, MCC bit 0,
-    /// or adaptive SS gate engaged) are skipped.  Wake-on-event paths reset
-    /// the adaptive counter so a gated SS resumes on the cycle after a
-    /// stream beat or SS register access lands.
-    ///
-    /// Returns the total number of words forwarded across all tiles.
+    /// Returns the total number of words moved across all tiles.
     pub fn step_tile_switches(&mut self) -> usize {
-        self.step_tile_switches_impl(true)
-    }
-
-    /// Second-pass variant for one routing cycle: accept crossing-delivered
-    /// words without re-advancing each tile's switch pipeline (see
-    /// `StreamSwitch::step_accept_only`). `route_streams` runs the switch twice
-    /// per cycle; only the first pass advances, so the AM020 per-stage latency
-    /// is decremented exactly once per cycle (#140 send-cadence fix).
-    pub fn step_tile_switches_accept_only(&mut self) -> usize {
-        self.step_tile_switches_impl(false)
-    }
-
-    fn step_tile_switches_impl(&mut self, advance: bool) -> usize {
         use crate::device::clock_control::ModuleKind;
         let mut total_forwarded = 0;
-        // Collect (col, row, ss_active) for adaptive tick; done in
-        // step_data_movement where DMA activity is also known.
         for i in 0..self.tiles.len() {
             if !self.tile_present[i] {
                 continue;
             }
             let col = self.tiles[i].col;
             let row = self.tiles[i].row;
-
-            // Column gate (top tier).
-            if !self.clock.is_column_active(col) {
+            if !self.clock.is_column_active(col)
+                || !self.clock.is_module_active(col, row, ModuleKind::StreamSwitch)
+            {
                 continue;
             }
-            // Module gate (mid tier): stream switch MCC bit 0.
-            if !self.clock.is_module_active(col, row, ModuleKind::StreamSwitch) {
-                continue;
-            }
-            // Adaptive gate (bottom tier). A compute or memtile switch idle long enough for
-            // its adaptive counter to engage costs the first word into it one cycle: it is
-            // stepped, at the pass that would have moved the word, one cycle late. A word
-            // pushed in before the first pass (the tile's core or trace unit; its own MM2S's first
-            // offer is refused at the port instead, `crossing_hold`) waits for the next cycle's
-            // first pass: the beat resets the idle counter at the end of
-            // the cycle (Wake 2, Phase 5 below). A word that crosses in after the first pass
-            // waits for the next cycle's second pass, so the switch also sits out that
-            // cycle's first pass (`ss_late_wake`).
-            //
-            // A shim switch costs nothing. Silicon (no-data trace probe, packets 135..400
-            // idle cycles apart against packets 48 apart): core trace -> memtile -> shim S2MM
-            // +2, the same route on through the next column's shim +2, memtile trace -> shim
-            // +1, shim trace -> next shim +0; and the shim's own trace packets reach its S2MM
-            // at the same delay after thousands of quiet cycles as after none. Measured for
-            // trace words and for words entering from North and West.
-            //
-            // One shim entry keeps the earlier charge: a data word of the shim's own DMA MM2S
-            // (the slave its mux feeds, `shim_mux_mm2s_slaves`) into a quiet shim switch is held
-            // one cycle, both passes skipped as for any gated switch. UNMEASURED, kept from the
-            // earlier model. The switch is stepped as a whole, so a trace word that happens to
-            // sit in it in that same cycle waits with the DMA word.
-            let shim = matches!(self.tiles[i].tile_kind, TileKind::ShimNoc | TileKind::ShimPl);
-            if shim && self.clock.is_adaptive_ss_engaged(col, row) {
-                let tile = &self.tiles[i];
-                let dma_word = tile
-                    .shim_mux_mm2s_slaves
-                    .iter()
-                    .flatten()
-                    .any(|&s| tile.stream_switch.slaves.get(s).is_some_and(|p| p.has_data()));
-                if dma_word {
-                    continue;
-                }
-            }
-            if !shim {
-                if advance && std::mem::take(&mut self.ss_late_wake[i]) {
-                    continue;
-                }
-                if self.clock.is_adaptive_ss_engaged(col, row) {
-                    let has_word = self.tiles[i].stream_switch.slaves.iter().any(|p| p.has_data());
-                    if advance {
-                        self.ss_gated_idle_first_pass[i] = !has_word;
-                    } else if has_word && self.ss_gated_idle_first_pass[i] {
-                        self.ss_late_wake[i] = true;
-                    }
-                    continue;
-                }
-            }
-
-            let forwarded = if advance {
-                self.tiles[i].stream_switch.step()
-            } else {
-                self.tiles[i].stream_switch.step_accept_only()
-            };
-            total_forwarded += forwarded;
-            // Drain any fatal errors from this tile's stream switch
+            total_forwarded += self.tiles[i].stream_switch.step();
             self.fatal_errors.append(&mut self.tiles[i].stream_switch.fatal_errors);
         }
         total_forwarded
@@ -182,12 +104,10 @@ impl TileArray {
         denied: &[&[crate::device::bank_arbiter::Requester]],
     ) -> (bool, bool, usize) {
         self.maybe_sp4a_probe();
-        self.hold_clock += 1;
-        // Phase 0: Port activity tracking reset.
-        // Seed cycle_active flags from pre-existing FIFO state before routing.
-        // Ports that receive data during routing will also be marked active.
-        // The coordinator reads these flags after routing to generate
-        // PORT_RUNNING trace events.
+        // Phase 0: the cycle starts for every stream port: each register slice latches its
+        // registered ready (every crossing this cycle is decided against it), and the per-cycle
+        // trace flags clear. The coordinator reads the flags after routing to generate
+        // PORT_RUNNING / PORT_STALLED / PORT_TLAST trace events.
         for (tile, &present) in self.tiles.iter_mut().zip(&self.tile_present) {
             if !present {
                 continue;
@@ -304,23 +224,24 @@ impl TileArray {
                     // an instantaneous wake would be.
                     //
                     // On a compute or memtile switch only a word crossing one of its ports is activity
-                    // (`cycle_beat`, or a word arriving at a slave outside a routing pass), and so is a
-                    // hold that woke it without a crossing (`crossing_hold`): a word parked in it, waiting
+                    // (`cycle_beat`, or a word arriving at a slave outside a routing cycle), and so is a
+                    // hold that woke it without a crossing (`quiet_hold`): a word parked in it, waiting
                     // for downstream room, is not. Silicon (mq / mr / sw probes, 2026-11-13): a feed parked
                     // in a switch for 128+ cycles pays that switch's wake at its restart. The shim keeps
                     // the earlier criterion (a held word counts): its gate is measured only for words
                     // entering it.
                     if self.clock.is_module_active(col, row, ModuleKind::StreamSwitch) {
                         let idx = self.tile_index(col, row);
+                        let woken = std::mem::take(&mut self.ss_woken_by_hold[idx]);
                         let ss = &self.tiles[idx].stream_switch;
-                        let ss_active = if self.holds_first_words(idx) {
-                            std::mem::take(&mut self.ss_woken_by_hold[idx])
-                                || ss.masters.iter().any(|p| p.cycle_beat)
-                                || ss.slaves.iter().any(|p| p.cycle_beat || p.arrived_since_tick)
-                        } else {
-                            ss.masters.iter().any(|p| p.cycle_active)
-                                || ss.slaves.iter().any(|p| p.cycle_active)
-                        };
+                        let ss_active = woken
+                            || if self.holds_first_words(idx) {
+                                ss.masters.iter().any(|p| p.cycle_beat)
+                                    || ss.slaves.iter().any(|p| p.cycle_beat || p.arrived_since_tick)
+                            } else {
+                                ss.masters.iter().any(|p| p.cycle_active)
+                                    || ss.slaves.iter().any(|p| p.cycle_active)
+                            };
                         self.clock.tick_adaptive_ss(col, row, ss_active);
                         for p in &mut self.tiles[idx].stream_switch.slaves {
                             p.arrived_since_tick = false;
@@ -331,8 +252,7 @@ impl TileArray {
         }
 
         let switch_pipelines_active = self.iter().any(|tile| tile.stream_switch.has_pipeline_data());
-        let streams_active =
-            words_routed > 0 || !self.inter_tile_pipeline.is_empty() || switch_pipelines_active;
+        let streams_active = words_routed > 0 || switch_pipelines_active;
         (dma_active, streams_active, words_routed)
     }
 
@@ -446,43 +366,30 @@ impl TileArray {
             self.backpressure_reach = Some(r);
         }
 
-        // Holds travelling back toward their sources reach their switches (`crossing_hold`).
-        self.step_hold_pulses();
+        // One synchronous cycle: every stage boundary below moves at most one word, into a stage
+        // that was ready at the start of the cycle (Phase 0), so the order of these steps does not
+        // change what moves. Sources push into their slave ports' first stages, the switches move
+        // their words on, the wires carry master to neighbouring slave, and the sinks take from
+        // their masters.
 
         // Step 1: DMA MM2S -> StreamSwitch slave ports
-        // Data from DMA output buffers enters the stream switch network
         words_routed += self.route_dma_to_tile_switches();
 
         // Step 2: Core stream -> StreamSwitch slave ports
-        // Data from core stream writes enters via the Core slave port (port 0)
         words_routed += self.route_core_to_tile_switches();
 
         // Step 2b: Trace unit -> StreamSwitch trace slave ports
-        // Binary trace packets enter on dedicated trace slave ports
         // (indices from AM025 gen_stream_ranges.rs)
         words_routed += self.route_trace_to_tile_switches();
 
         // Step 2c: Control packet read responses -> TileCtrl slave ports
-        // Queued OP_READ response words drain into TileCtrl slave ports
-        // as FIFO space permits (backpressure-aware, same as trace).
         words_routed += self.drain_ctrl_responses();
 
-        // Step 3: StreamSwitch local routing (first pass)
-        // Apply configured routes within each tile: slave -> master
+        // Step 3: inside each switch: port stages, switch FIFOs, crossbar.
         words_routed += self.step_tile_switches();
 
-        // Step 4: Inter-tile propagation
-        // Physical wires carry data between adjacent tiles:
-        // - North masters -> South slaves of tile above
-        // - South masters -> North slaves of tile below
+        // Step 4: Inter-tile wires: a master's last stage -> the neighbour's slave.
         words_routed += self.propagate_inter_tile();
-
-        // Step 5: StreamSwitch local routing (second pass)
-        // Forward newly arrived (crossing-delivered) data through local routes.
-        // ACCEPT-ONLY: must not re-advance the per-stage latency pipeline, which
-        // the first pass (Step 3) already advanced this cycle -- advancing twice
-        // halves the AM020 register-slice latency (#140 send-cadence fix).
-        words_routed += self.step_tile_switches_accept_only();
 
         // Step 6: StreamSwitch master ports -> DMA S2MM
         // Data reaching DMA master ports enters DMA input buffers
@@ -496,12 +403,11 @@ impl TileArray {
         // Data reaching the TileCtrl master port gets processed as register writes
         words_routed += self.route_tile_switches_to_ctrl();
 
-        // Step 9: Mark stalled ports. After all routing for this cycle, any port
-        // still holding data that did not beat this cycle was backpressured --
+        // Step 9: Mark stalled ports. After all routing for this cycle, a port
+        // still holding a word that could have left it was backpressured --
         // that is the HW PORT_STALLED condition. Evaluated here (not mid-route)
         // so it reflects the final cycle_beat state and stays exclusive with
-        // PORT_RUNNING. Without this, circuit-routed DMA ports never emitted
-        // PORT_STALLED even though HW asserts it (confirmed on NPU1).
+        // PORT_RUNNING (confirmed on NPU1).
         for (tile, &present) in self.tiles.iter_mut().zip(&self.tile_present) {
             if !present {
                 continue;
@@ -529,8 +435,12 @@ impl TileArray {
                 continue;
             }
 
-            // Check Core master port (port 0) for data
-            if self.tiles[i].stream_switch.masters[0].fifo.is_empty() {
+            // Verify it's a Core port
+            if !matches!(self.tiles[i].stream_switch.masters[0].port_type, PortType::Core) {
+                continue;
+            }
+            // The word that may leave the Core master this cycle.
+            if self.tiles[i].stream_switch.masters[0].peek().is_none() {
                 continue;
             }
 
@@ -539,9 +449,8 @@ impl TileArray {
             if !self.tiles[i].stream_input_has_room(0) {
                 continue;
             }
-
-            // Verify it's a Core port
-            if !matches!(self.tiles[i].stream_switch.masters[0].port_type, PortType::Core) {
+            if self.holds_crossing(i, Crossing::OutOf) {
+                self.note_hold(i);
                 continue;
             }
 
@@ -600,8 +509,15 @@ impl TileArray {
                 }
             }
 
-            // Drain all pending words from the TileCtrl master port
-            while self.tiles[i].stream_switch.masters[master_idx].has_data() {
+            // The control unit takes the word that may leave the TileCtrl master this cycle.
+            if self.tiles[i].stream_switch.masters[master_idx].peek().is_none() {
+                continue;
+            }
+            if self.holds_crossing(i, Crossing::OutOf) {
+                self.note_hold(i);
+                continue;
+            }
+            {
                 if let Some((data, tlast)) = self.tiles[i].stream_switch.masters[master_idx].pop_with_tlast()
                 {
                     let col = self.tiles[i].col;
@@ -731,8 +647,8 @@ impl TileArray {
     /// data is pushed to tile.stream_output. This routes that data to
     /// the Core slave port (port 0) on the tile's StreamSwitch.
     ///
-    /// A beat leaves the core's output buffer only when its slave port can take it. The
-    /// buffer then fills and the core stalls on `STREAM_FIFO_DEPTH`; popping first and
+    /// A beat leaves the core's output buffer only when its slave port can take it, one a cycle.
+    /// The buffer then fills and the core stalls on `STREAM_FIFO_DEPTH`; popping first and
     /// pushing second silently dropped every beat that met a full slave port.
     fn route_core_to_tile_switches(&mut self) -> usize {
         let mut words_routed = 0;
@@ -745,24 +661,26 @@ impl TileArray {
             // slave of the same index.  The stream switch then routes it by its local routes.
             for port in 0..8u8 {
                 let slave_port = port as usize;
-                while slave_port < self.tiles[i].stream_switch.slaves.len()
-                    && self.tiles[i].stream_switch.slaves[slave_port].can_accept()
+                if slave_port >= self.tiles[i].stream_switch.slaves.len()
+                    || self.tiles[i].stream_output_len(port) == 0
+                    || !self.tiles[i].stream_switch.slaves[slave_port].can_accept()
                 {
-                    let Some((data, tlast)) = self.tiles[i].pop_stream_output_beat(port) else {
-                        break;
-                    };
-                    let accepted =
-                        self.tiles[i].stream_switch.slaves[slave_port].push_with_tlast(data, tlast);
-                    debug_assert!(accepted, "slave port {slave_port} reported room and refused a beat");
-                    words_routed += 1;
-                    log::debug!(
-                        "Core->TileSwitch: tile({},{}) slave[{}] <- 0x{:08X}",
-                        self.tiles[i].col,
-                        self.tiles[i].row,
-                        slave_port,
-                        data
-                    );
+                    continue;
                 }
+                if self.holds_crossing(i, Crossing::Into(slave_port)) {
+                    self.note_hold(i);
+                    continue;
+                }
+                let (data, tlast) = self.tiles[i].pop_stream_output_beat(port).expect("non-empty");
+                self.tiles[i].stream_switch.slaves[slave_port].push_with_tlast(data, tlast);
+                words_routed += 1;
+                log::debug!(
+                    "Core->TileSwitch: tile({},{}) slave[{}] <- 0x{:08X}",
+                    self.tiles[i].col,
+                    self.tiles[i].row,
+                    slave_port,
+                    data
+                );
             }
         }
 
@@ -791,55 +709,39 @@ impl TileArray {
             }
             let tile_kind = self.tiles[i].tile_kind;
 
-            match tile_kind {
+            // (slave port, from the core-module unit?) per trace unit of this tile. The shim has a
+            // single PL-module trace unit; its config registers (0x340D0+) write to `core_trace`,
+            // and shim DMA / lock / port events are routed there too.
+            let units: &[(usize, bool)] = match tile_kind {
                 TileKind::Compute => {
-                    let aie_trace = compute::TRACE_SLAVE_START as usize;
-                    let mem_trace = compute::TRACE_SLAVE_END as usize;
-
-                    // Core trace -> AIE_TRACE slave port
-                    while self.tiles[i].core_trace.has_pending_words()
-                        && self.tiles[i].stream_switch.slaves[aie_trace].can_accept()
-                    {
-                        let (word, tlast) = self.tiles[i].core_trace.pop_word().unwrap();
-                        self.tiles[i].stream_switch.slaves[aie_trace].push_with_tlast(word, tlast);
-                        words_routed += 1;
-                    }
-                    // Memory trace -> MEM_TRACE slave port
-                    while self.tiles[i].mem_trace.has_pending_words()
-                        && self.tiles[i].stream_switch.slaves[mem_trace].can_accept()
-                    {
-                        let (word, tlast) = self.tiles[i].mem_trace.pop_word().unwrap();
-                        self.tiles[i].stream_switch.slaves[mem_trace].push_with_tlast(word, tlast);
-                        words_routed += 1;
-                    }
+                    &[(compute::TRACE_SLAVE_START as usize, true), (compute::TRACE_SLAVE_END as usize, false)]
                 }
-                TileKind::Mem => {
-                    let trace_port = mem_tile::TRACE_SLAVE_START as usize;
-
-                    while self.tiles[i].mem_trace.has_pending_words()
-                        && self.tiles[i].stream_switch.slaves[trace_port].can_accept()
-                    {
-                        let (word, tlast) = self.tiles[i].mem_trace.pop_word().unwrap();
-                        self.tiles[i].stream_switch.slaves[trace_port].push_with_tlast(word, tlast);
-                        words_routed += 1;
-                    }
+                TileKind::Mem => &[(mem_tile::TRACE_SLAVE_START as usize, false)],
+                TileKind::ShimNoc | TileKind::ShimPl => &[(shim::TRACE_SLAVE_START as usize, true)],
+            };
+            for &(port, core_unit) in units {
+                let tile = &self.tiles[i];
+                let unit = if core_unit {
+                    &tile.core_trace
+                } else {
+                    &tile.mem_trace
+                };
+                if !unit.has_pending_words() || !tile.stream_switch.slaves[port].can_accept() {
+                    continue;
                 }
-                TileKind::ShimNoc | TileKind::ShimPl => {
-                    // Shim has a single PL-module trace unit. Its config
-                    // registers (0x340D0+) write to `core_trace`, and shim
-                    // DMA / lock / port events are routed there too -- so
-                    // pull pending words from `core_trace`, not `mem_trace`
-                    // (which is unused on shim).
-                    let trace_port = shim::TRACE_SLAVE_START as usize;
-
-                    while self.tiles[i].core_trace.has_pending_words()
-                        && self.tiles[i].stream_switch.slaves[trace_port].can_accept()
-                    {
-                        let (word, tlast) = self.tiles[i].core_trace.pop_word().unwrap();
-                        self.tiles[i].stream_switch.slaves[trace_port].push_with_tlast(word, tlast);
-                        words_routed += 1;
-                    }
+                if self.holds_crossing(i, Crossing::Into(port)) {
+                    self.note_hold(i);
+                    continue;
                 }
+                let tile = &mut self.tiles[i];
+                let unit = if core_unit {
+                    &mut tile.core_trace
+                } else {
+                    &mut tile.mem_trace
+                };
+                let (word, tlast) = unit.pop_word().unwrap();
+                tile.stream_switch.slaves[port].push_with_tlast(word, tlast);
+                words_routed += 1;
             }
         }
 
@@ -1016,8 +918,6 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
     /// DMA slave port ranges come from gen_stream_ranges.rs (AM025-derived).
     fn route_dma_to_tile_switches(&mut self) -> usize {
         use crate::device::stream_switch::PortType;
-        use crate::device::dma::StreamData;
-        use std::collections::VecDeque;
         let mut words_routed = 0;
 
         // No source-side gate for an MM2S whose circuit ends at an un-armed S2MM
@@ -1039,18 +939,13 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
         // (mode >= 2). Empty at mode 0 (default) and whenever no terminal is cold.
         let (campaign_drain, _campaign_accept) = self.sp4a_campaign_gates();
 
-        // The source switch's hold (`crossing_hold`): a quiet compute or memtile switch refuses
-        // its own MM2S's first offer, and a hold that came back from the stream's route takes the
-        // port's slot it is due in. Decided before the borrows below, from what each port offers.
-        // A shim's MM2S port takes the packet stage's holds (`crossing_hold`) but never the quiet switch's.
+        // The source switch's hold (`quiet_hold`): a quiet switch refuses its own MM2S's first offer.
+        // Decided before the borrows below, from what each port offers.
         let mut held_ports: Vec<(usize, usize)> = Vec::new();
-        let mut woken: Vec<usize> = Vec::new();
-        let mut offers: Vec<(usize, usize, bool)> = Vec::new();
         for i in 0..self.tiles.len() {
             if !self.tile_present[i] {
                 continue;
             }
-            let quiet = self.switch_is_quiet(i);
             let s2mm = self.dma_engines[i].s2mm_channel_count() as u8;
             for ch in 0..self.dma_engines[i].mm2s_channel_count() as u8 {
                 let slave = match self.tiles[i].tile_kind {
@@ -1063,17 +958,15 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                         }
                     }
                 };
-                let offered = self.dma_engines[i].has_stream_out_for_channel(s2mm + ch);
-                let would_send =
-                    offered && self.tiles[i].stream_switch.slaves.get(slave).is_some_and(|p| p.can_accept());
-                if would_send && quiet {
-                    woken.push(i);
-                    held_ports.push((i, slave));
-                } else if self.port_hold_due(i, slave, would_send) {
+                let would_send = self.dma_engines[i].has_stream_out_for_channel(s2mm + ch)
+                    && self.tiles[i].stream_switch.slaves.get(slave).is_some_and(|p| p.can_accept());
+                if would_send && self.holds_crossing(i, Crossing::Into(slave)) {
                     held_ports.push((i, slave));
                 }
-                offers.push((i, slave, offered));
             }
+        }
+        for &(i, _) in &held_ports {
+            self.note_hold(i);
         }
 
         // Split-borrow fields once so the hot loop doesn't re-index self.* per
@@ -1082,8 +975,6 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
         let dma_engines = &mut self.dma_engines;
         let fatal_errors = &mut self.fatal_errors;
         let present = &self.tile_present;
-        // The first word each port sent this cycle (a port moves one word a cycle).
-        let mut sent_words: Vec<(usize, usize, u32, bool)> = Vec::new();
 
         for i in 0..tiles.len() {
             if !present[i] {
@@ -1170,60 +1061,29 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                     continue;
                 }
 
-                // Drain this channel's stream_out, attempting delivery for
-                // each word.  Retain blocked words for next cycle, preserving
-                // FIFO order on the channel's own queue.
-                let mut retained: VecDeque<StreamData> = VecDeque::new();
-                while let Some(data) = dma.pop_stream_out_for_channel(combined_ch) {
-                    let slave = &mut tile.stream_switch.slaves[slave_idx];
-                    if slave.can_accept() {
-                        slave.push_with_tlast(data.data, data.tlast);
-                        words_routed += 1;
-                        if !sent_words.iter().any(|w| w.0 == i && w.1 == slave_idx) {
-                            sent_words.push((i, slave_idx, data.data, data.tlast));
-                        }
-                        let prefix = if tile_kind.is_shim() { "Shim" } else { "tile" };
-                        log::info!(
-                            "DMA_MM2S->TileSwitch: {} ({},{}) slave[{}] <- 0x{:08X}{} ({})",
-                            prefix,
-                            col,
-                            row,
-                            slave_idx,
-                            data.data,
-                            if data.tlast { " TLAST" } else { "" },
-                            desc
-                        );
-                    } else {
-                        // Slave FIFO full -- stop trying for this channel
-                        // (further words for the same slave would also
-                        // bounce, and we want to preserve order).
-                        retained.push_back(data);
-                        // Drain the remaining words for this channel into
-                        // retained too so order is preserved end-to-end.
-                        while let Some(d) = dma.pop_stream_out_for_channel(combined_ch) {
-                            retained.push_back(d);
-                        }
-                        break;
-                    }
+                // The MM2S hands its next word to the slave port's first stage when that stage is
+                // ready: one word a cycle.
+                if !dma.has_stream_out_for_channel(combined_ch)
+                    || !tile.stream_switch.slaves[slave_idx].can_accept()
+                {
+                    continue;
                 }
-
-                if !retained.is_empty() {
-                    dma.prepend_stream_out_for_channel(combined_ch, retained);
-                }
+                let data = dma.pop_stream_out_for_channel(combined_ch).expect("offered");
+                tile.stream_switch.slaves[slave_idx].push_with_tlast(data.data, data.tlast);
+                words_routed += 1;
+                let prefix = if tile_kind.is_shim() { "Shim" } else { "tile" };
+                log::info!(
+                    "DMA_MM2S->TileSwitch: {} ({},{}) slave[{}] <- 0x{:08X}{} ({})",
+                    prefix,
+                    col,
+                    row,
+                    slave_idx,
+                    data.data,
+                    if data.tlast { " TLAST" } else { "" },
+                    desc
+                );
             }
         }
-
-        for i in woken {
-            self.note_hold(i);
-        }
-        for (i, slave, offered) in offers {
-            let sent = self.tiles[i].stream_switch.slaves[slave].cycle_beat;
-            self.note_port_cycle(i, slave, sent, offered);
-        }
-        for (i, slave, data, tlast) in sent_words {
-            self.note_packet_word(i, slave, data, tlast);
-        }
-        self.expire_port_holds();
         words_routed
     }
 
@@ -1244,34 +1104,10 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
         // whenever no terminal is cold.
         let (_campaign_drain, campaign_accept) = self.sp4a_campaign_gates();
 
+        // The sink end of a quiet switch's master holds its first word (`quiet_hold`).
         let quiet: Vec<bool> = (0..self.tiles.len())
-            .map(|i| self.tile_present[i] && self.switch_is_quiet(i))
+            .map(|i| self.tile_present[i] && self.holds_crossing(i, Crossing::OutOf))
             .collect();
-        // Drain holds whose slot has come (`crossing_hold`): the master passes its S2MM no word.
-        let mut drain_held: Vec<(usize, usize)> = Vec::new();
-        if !self.drain_holds.is_empty() {
-            let mut due: Vec<(usize, usize)> = self.drain_holds.iter().map(|h| (h.tile, h.master)).collect();
-            due.sort_unstable();
-            due.dedup();
-            for (i, m) in due {
-                let would_pass = self.s2mm_channel_of(i, m).is_some_and(|ch| {
-                    let dma = &self.dma_engines[i];
-                    let accepts = if self.tiles[i].tile_kind.is_shim() {
-                        dma.can_accept_stream_in_for_routing(ch)
-                    } else {
-                        dma.can_accept_stream_in_same_cycle(ch)
-                    };
-                    dma.channel_is_started(ch)
-                        && accepts
-                        && !quiet[i]
-                        && self.tiles[i].stream_switch.masters[m].has_data()
-                });
-                if self.drain_hold_due(i, m, would_pass) {
-                    drain_held.push((i, m));
-                }
-            }
-        }
-        let mut drain_cycles: Vec<(usize, usize, bool, bool)> = Vec::new();
         let mut woken: Vec<usize> = Vec::new();
         let tiles = &mut self.tiles;
         let dma_engines = &mut self.dma_engines;
@@ -1318,34 +1154,16 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
 
                 if let Some(ch) = dma_channel {
                     let master = &mut tile.stream_switch.masters[master_port];
-                    // Debug: check if master has data
-                    let fifo_len = master.fifo.len();
-                    if fifo_len > 0 {
-                        let can_accept = dma.can_accept_stream_in_for_routing(ch);
-                        log::debug!(
-                            "TileSwitch->DMA check: tile ({},{}) master[{}] ch {} fifo_len={} can_accept={}",
-                            col,
-                            row,
-                            master_port,
-                            ch,
-                            fifo_len,
-                            can_accept
-                        );
-                    }
+                    // The word on offer: the one that may leave the master's last stage this cycle.
+                    let offered = master.peek().is_some();
 
-                    // Per-channel backpressure: only pop from master if the
-                    // target channel's FIFO has space. Each S2MM channel has its
-                    // own buffer, so one channel can't block another.
+                    // Per-channel backpressure: the master hands its word on only if the
+                    // target channel's ingress has room. Each S2MM channel has its own buffer,
+                    // so one channel can't block another.
                     //
-                    // `can_accept_stream_in_for_routing` enforces two invariants:
-                    // (1) The registered-FIFO ordering fix (#140): a slot freed by
-                    //     Phase 3 drain is not available to the producer in the same
-                    //     cycle -- the effective capacity is checked against
-                    //     start-of-cycle occupancy (current + drained_this_cycle).
-                    // (2) The per-BD TREADY deassert (#140 bd_switch_accept_block):
-                    //     when a BD boundary is crossed, TREADY deasserts for one
-                    //     cycle so the recv port traces `on16 off1` not front-loaded.
-                    //     When the refusal is that gap, elapse one cycle of it here.
+                    // The ingress ready also deasserts for one cycle at a BD boundary (#140
+                    // bd_switch_accept_block: the recv port traces `on16 off1`, not front-loaded);
+                    // when the refusal is that gap, elapse one cycle of it here.
                     // An unstarted/unconfigured S2MM channel asserts no TREADY:
                     // it neither accepts nor buffers stream data. The terminal
                     // memtile->shim (of_out) send must not pre-fill the fabric
@@ -1357,19 +1175,12 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                     if !dma.channel_is_started(ch) {
                         continue;
                     }
-                    drain_cycles.push((i, master_port, false, fifo_len > 0));
-                    // A parked word's hold come down the route (`crossing_hold`): no word reaches
-                    // the S2MM this cycle.
-                    if drain_held.contains(&(i, master_port)) {
-                        dma.note_stream_offer(ch, false);
-                        continue;
-                    }
                     // A beat held at the master port is on offer whether or not the channel takes it
                     // (STREAM_STARVATION is low while one is).
-                    dma.note_stream_offer(ch, fifo_len > 0);
+                    dma.note_stream_offer(ch, offered);
                     // Combinational cold-terminal hold (#140 SP-4a campaign): an
                     // interior armed S2MM that transitively feeds a cold terminal
-                    // presents TREADY-low this cycle, so its master FIFO retains
+                    // presents TREADY-low this cycle, so its master retains
                     // the word and the fabric backs up toward the source rather
                     // than the buffer absorbing ahead of the still-cold sink.
                     if campaign_accept.contains(&(i, ch)) {
@@ -1378,24 +1189,22 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                     // DMA_S2MM_n_MEMORY_BACKPRESSURE: the ingress FIFO is full with a beat
                     // on offer to it (from the skid stage or this master port). Decided on
                     // occupancy alone, before the accept, whatever else refuses the beat.
-                    dma.note_ingress_offer(ch, fifo_len > 0);
-                    // A word parked in a quiet compute or memtile switch reaches its S2MM one
-                    // cycle after the S2MM could take it: the switch's hold (`crossing_hold`). An
-                    // awake one hands the S2MM a word in the cycle its write freed a slot; the
-                    // shim keeps the registered ready.
+                    dma.note_ingress_offer(ch, offered);
+                    // An awake compute or memtile switch hands the S2MM a word in the cycle its write
+                    // freed a slot; the shim keeps the registered ready.
                     let accepts = if is_shim {
                         dma.can_accept_stream_in_for_routing(ch)
                     } else {
                         dma.can_accept_stream_in_same_cycle(ch)
                     };
-                    if accepts && fifo_len > 0 && quiet[i] {
-                        woken.push(i);
-                        continue;
-                    }
                     if !accepts {
                         // The TREADY gap still elapses on an idle cycle: it is a timed
                         // deassert, not a response to the offer.
                         dma.consume_bd_switch_accept_block(ch as usize);
+                        continue;
+                    }
+                    if offered && quiet[i] {
+                        woken.push(i);
                         continue;
                     }
 
@@ -1406,9 +1215,6 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                         let new_len = dma.stream_in_len();
                         if push_result {
                             words_routed += 1;
-                            if let Some(last) = drain_cycles.last_mut() {
-                                last.2 = true;
-                            }
                             log::info!("TileSwitch->DMA: tile ({},{}) master[{}] -> DMA ch {} = 0x{:08X} (stream_in_len={})",
                                 col, row, master_port, ch, data, new_len);
                         } else {
@@ -1428,12 +1234,6 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
         for i in woken {
             self.note_hold(i);
         }
-        for (i, master, sent, offered) in drain_cycles {
-            if sent || offered {
-                self.note_drain_cycle(i, master, sent, offered);
-            }
-        }
-        self.expire_drain_holds();
         words_routed
     }
 
@@ -1463,445 +1263,180 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
     /// - **Shim West->East**: West masters 8-11 -> East slaves 18-21
     ///
     /// Returns the number of words transferred between tiles.
-    fn propagate_inter_tile(&mut self) -> usize {
-        use crate::device::tile::isolation as iso;
-        // Phase 1: Advance the pipeline -- deliver words that have completed
-        // their inter-tile traversal and decrement countdown timers.
-        let mut words_transferred = self.advance_inter_tile_pipeline();
-
-        // Phase 2: Accept new words from source masters into the pipeline.
-        // Each transfer: (src_col, src_row, src_master_idx, dst_col, dst_row, dst_slave_idx, data, tlast)
-        let mut transfers: Vec<(u8, u8, usize, u8, u8, usize, u32, bool)> = Vec::new();
-        let quiet: Vec<bool> = (0..self.tiles.len())
-            .map(|i| self.tile_present[i] && self.switch_is_quiet(i))
-            .collect();
-        let mut held_src: Vec<usize> = Vec::new();
-
-        // Iterate through all tiles and check North/South master ports
-        for col in self.tile_col_start..self.cols {
-            for row in 0..self.rows {
-                if !self.arch.is_valid_tile(col, row) {
-                    continue;
-                }
-                let idx = self.tile_index(col, row);
-                let tile_kind = self.tiles[idx].tile_kind;
-
-                // Check North masters - data flows to tile above (row + 1)
-                if row + 1 < self.rows && self.arch.is_valid_tile(col, row + 1) {
-                    let above_idx = self.tile_index(col, row + 1);
-                    let above_type = self.tiles[above_idx].tile_kind;
-
-                    // Determine port mappings based on tile types (AM025-derived constants)
-                    let (north_master_start, north_master_count, south_slave_start) =
-                        match (tile_kind, above_type) {
-                            (TileKind::ShimNoc | TileKind::ShimPl, TileKind::Mem) => (
-                                shim::NORTH_MASTER_START as usize,
-                                (shim::NORTH_MASTER_END - shim::NORTH_MASTER_START + 1) as usize,
-                                mem_tile::SOUTH_SLAVE_START as usize,
-                            ),
-                            (TileKind::Mem, TileKind::Compute) => (
-                                mem_tile::NORTH_MASTER_START as usize,
-                                (mem_tile::NORTH_MASTER_END - mem_tile::NORTH_MASTER_START + 1) as usize,
-                                compute::SOUTH_SLAVE_START as usize,
-                            ),
-                            (TileKind::Compute, TileKind::Compute) => (
-                                compute::NORTH_MASTER_START as usize,
-                                (compute::NORTH_MASTER_END - compute::NORTH_MASTER_START + 1) as usize,
-                                compute::SOUTH_SLAVE_START as usize,
-                            ),
-                            _ => continue,
-                        };
-
-                    // Transfer from each North master to corresponding South slave
-                    for i in 0..north_master_count {
-                        let master_idx = north_master_start + i;
-                        let slave_idx = south_slave_start + i;
-
-                        if master_idx < self.tiles[idx].stream_switch.masters.len() {
-                            let port = &self.tiles[idx].stream_switch.masters[master_idx];
-                            if let (Some(&data), Some(tlast)) = (port.fifo.front(), port.peek_tlast()) {
-                                // Tile_Control isolation: a north-bound
-                                // word is incoming-from-south at the
-                                // destination, so it's gated by dst's
-                                // SOUTH bit. HW absorbs the word at the
-                                // boundary; we drop the transfer here.
-                                if self.tiles[above_idx].isolation & iso::SOUTH != 0 {
-                                    continue;
-                                }
-                                // Admit only if the destination slave has a free slot, counting
-                                // words still on the wire (none at the measured wire latency of 0)
-                                // and words its switch is moving on (`StreamPort::reserved`). The
-                                // wire adds no storage: one more tile adds exactly one ext->ext
-                                // crossing's 8 words (R4-D3) and 4 cycles (gen_stream_rtt_probe).
-                                if slave_idx < self.tiles[above_idx].stream_switch.slaves.len() && {
-                                    let slave = &self.tiles[above_idx].stream_switch.slaves[slave_idx];
-                                    slave.occupancy() + self.inflight_to(above_idx, slave_idx)
-                                        < slave.fifo_capacity
-                                } {
-                                    transfers.push((
-                                        col,
-                                        row,
-                                        master_idx,
-                                        col,
-                                        row + 1,
-                                        slave_idx,
-                                        data,
-                                        tlast,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Check South masters - data flows to tile below (row - 1)
-                if row > 0 && self.arch.is_valid_tile(col, row - 1) {
-                    let below_idx = self.tile_index(col, row - 1);
-                    let below_type = self.tiles[below_idx].tile_kind;
-
-                    // Determine port mappings based on tile types (AM025-derived constants)
-                    let (south_master_start, south_master_count, north_slave_start) =
-                        match (tile_kind, below_type) {
-                            (TileKind::Mem, TileKind::ShimNoc | TileKind::ShimPl) => (
-                                mem_tile::SOUTH_MASTER_START as usize,
-                                (mem_tile::SOUTH_MASTER_END - mem_tile::SOUTH_MASTER_START + 1) as usize,
-                                shim::NORTH_SLAVE_START as usize,
-                            ),
-                            (TileKind::Compute, TileKind::Mem) => (
-                                compute::SOUTH_MASTER_START as usize,
-                                (compute::SOUTH_MASTER_END - compute::SOUTH_MASTER_START + 1) as usize,
-                                mem_tile::NORTH_SLAVE_START as usize,
-                            ),
-                            (TileKind::Compute, TileKind::Compute) => (
-                                compute::SOUTH_MASTER_START as usize,
-                                (compute::SOUTH_MASTER_END - compute::SOUTH_MASTER_START + 1) as usize,
-                                compute::NORTH_SLAVE_START as usize,
-                            ),
-                            _ => continue,
-                        };
-
-                    // Transfer from each South master to corresponding North slave
-                    for i in 0..south_master_count {
-                        let master_idx = south_master_start + i;
-                        let slave_idx = north_slave_start + i;
-
-                        if master_idx < self.tiles[idx].stream_switch.masters.len() {
-                            let port = &self.tiles[idx].stream_switch.masters[master_idx];
-                            if let (Some(&data), Some(tlast)) = (port.fifo.front(), port.peek_tlast()) {
-                                // South-bound is incoming-from-north at
-                                // dst -- gated by dst's NORTH bit.
-                                if self.tiles[below_idx].isolation & iso::NORTH != 0 {
-                                    continue;
-                                }
-                                // Admit only into a free slot of the destination slave; see the
-                                // North-site comment.
-                                if slave_idx < self.tiles[below_idx].stream_switch.slaves.len() && {
-                                    let slave = &self.tiles[below_idx].stream_switch.slaves[slave_idx];
-                                    slave.occupancy() + self.inflight_to(below_idx, slave_idx)
-                                        < slave.fifo_capacity
-                                } {
-                                    transfers.push((
-                                        col,
-                                        row,
-                                        master_idx,
-                                        col,
-                                        row - 1,
-                                        slave_idx,
-                                        data,
-                                        tlast,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    pub(super) fn propagate_inter_tile(&mut self) -> usize {
+        use crate::device::stream_switch::{PortDir, PortRef};
+        if self.wires.is_none() {
+            self.wires = Some(self.build_wires());
         }
-
-        // Check East masters - data flows to tile to the right (col + 1)
-        for col in self.tile_col_start..self.cols {
-            for row in 0..self.rows {
-                if !self.arch.is_valid_tile(col, row) {
-                    continue;
-                }
-                let idx = self.tile_index(col, row);
-                let tile_kind = self.tiles[idx].tile_kind;
-
-                if col + 1 < self.cols && self.arch.is_valid_tile(col + 1, row) {
-                    let right_idx = self.tile_index(col + 1, row);
-                    let right_type = self.tiles[right_idx].tile_kind;
-
-                    // East masters on source -> West slaves on destination (AM025-derived)
-                    let (east_master_start, east_count, west_slave_start) = match (tile_kind, right_type) {
-                        (TileKind::Compute, TileKind::Compute) => (
-                            compute::EAST_MASTER_START as usize,
-                            (compute::EAST_MASTER_END - compute::EAST_MASTER_START + 1) as usize,
-                            compute::WEST_SLAVE_START as usize,
-                        ),
-                        (TileKind::ShimNoc | TileKind::ShimPl, TileKind::ShimNoc | TileKind::ShimPl) => (
-                            shim::EAST_MASTER_START as usize,
-                            (shim::EAST_MASTER_END - shim::EAST_MASTER_START + 1) as usize,
-                            shim::WEST_SLAVE_START as usize,
-                        ),
-                        _ => continue,
-                    };
-
-                    for i in 0..east_count {
-                        let master_idx = east_master_start + i;
-                        let slave_idx = west_slave_start + i;
-
-                        if master_idx < self.tiles[idx].stream_switch.masters.len() {
-                            let port = &self.tiles[idx].stream_switch.masters[master_idx];
-                            if let (Some(&data), Some(tlast)) = (port.fifo.front(), port.peek_tlast()) {
-                                // East-bound is incoming-from-west at
-                                // dst -- gated by dst's WEST bit.
-                                if self.tiles[right_idx].isolation & iso::WEST != 0 {
-                                    continue;
-                                }
-                                // Admit only into a free slot of the destination slave; see the
-                                // North-site comment.
-                                if slave_idx < self.tiles[right_idx].stream_switch.slaves.len() && {
-                                    let slave = &self.tiles[right_idx].stream_switch.slaves[slave_idx];
-                                    slave.occupancy() + self.inflight_to(right_idx, slave_idx)
-                                        < slave.fifo_capacity
-                                } {
-                                    transfers.push((
-                                        col,
-                                        row,
-                                        master_idx,
-                                        col + 1,
-                                        row,
-                                        slave_idx,
-                                        data,
-                                        tlast,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // West masters on source -> East slaves on destination (col - 1)
-                if col > self.tile_col_start && self.arch.is_valid_tile(col - 1, row) {
-                    let left_idx = self.tile_index(col - 1, row);
-                    let left_type = self.tiles[left_idx].tile_kind;
-
-                    // West masters on source -> East slaves on destination (AM025-derived)
-                    let (west_master_start, west_count, east_slave_start) = match (tile_kind, left_type) {
-                        (TileKind::Compute, TileKind::Compute) => (
-                            compute::WEST_MASTER_START as usize,
-                            (compute::WEST_MASTER_END - compute::WEST_MASTER_START + 1) as usize,
-                            compute::EAST_SLAVE_START as usize,
-                        ),
-                        (TileKind::ShimNoc | TileKind::ShimPl, TileKind::ShimNoc | TileKind::ShimPl) => (
-                            shim::WEST_MASTER_START as usize,
-                            (shim::WEST_MASTER_END - shim::WEST_MASTER_START + 1) as usize,
-                            shim::EAST_SLAVE_START as usize,
-                        ),
-                        _ => continue,
-                    };
-
-                    for i in 0..west_count {
-                        let master_idx = west_master_start + i;
-                        let slave_idx = east_slave_start + i;
-
-                        if master_idx < self.tiles[idx].stream_switch.masters.len() {
-                            let port = &self.tiles[idx].stream_switch.masters[master_idx];
-                            if let (Some(&data), Some(tlast)) = (port.fifo.front(), port.peek_tlast()) {
-                                // West-bound is incoming-from-east at
-                                // dst -- gated by dst's EAST bit.
-                                if self.tiles[left_idx].isolation & iso::EAST != 0 {
-                                    continue;
-                                }
-                                // Admit only into a free slot of the destination slave; see the
-                                // North-site comment.
-                                if slave_idx < self.tiles[left_idx].stream_switch.slaves.len() && {
-                                    let slave = &self.tiles[left_idx].stream_switch.slaves[slave_idx];
-                                    slave.occupancy() + self.inflight_to(left_idx, slave_idx)
-                                        < slave.fifo_capacity
-                                } {
-                                    transfers.push((
-                                        col,
-                                        row,
-                                        master_idx,
-                                        col - 1,
-                                        row,
-                                        slave_idx,
-                                        data,
-                                        tlast,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // A word parked in a quiet switch leaves one cycle after it could, and its hold goes down
-        // the route to the S2MM draining it (`crossing_hold`).
-        let mut held_masters: Vec<(usize, usize)> = Vec::new();
-        transfers.retain(|t| {
-            let si = self.tile_index(t.0, t.1);
-            if quiet[si] {
-                held_src.push(si);
-                held_masters.push((si, t.2));
-                false
-            } else {
-                true
-            }
-        });
-        for (si, master) in held_masters {
-            self.launch_drain_hold(si, master);
-        }
-
-        // Pop words from source masters into the inter-tile pipeline.
-        // Words will be delivered after ROUTE_LATENCY_PER_HOP cycles.
-        use xdna_archspec::aie2::timing::INTER_TILE_HOP_LATENCY as ROUTE_LATENCY_PER_HOP;
-        use crate::device::stream_switch::{PortRef, PortDir};
-
-        for (src_col, src_row, src_master, dst_col, dst_row, dst_slave, _data, _tlast) in transfers {
-            let src_idx = self.tile_index(src_col, src_row);
-            let dst_idx = self.tile_index(dst_col, dst_row);
-
-            // Pop from source master (with TLAST)
-            if let Some((data, tlast)) =
-                self.tiles[src_idx].stream_switch.masters[src_master].pop_with_tlast()
+        let wires = self.wires.take().expect("built");
+        let mut words_transferred = 0;
+        for w in &wires {
+            // The word that may leave the master's last stage this cycle, into a slave first stage
+            // that was ready at the start of it.
+            if self.tiles[w.src].stream_switch.masters[w.master].peek().is_none()
+                || !self.tiles[w.dst].stream_switch.slaves[w.slave].can_accept()
             {
-                self.crossing_feeders[dst_idx][dst_slave] = Some((src_idx, src_master));
-                // A word entering a quiet switch that moved nothing this cycle's first pass waits
-                // there one cycle (`step_tile_switches_impl`); its hold heads back to the source.
-                if quiet[dst_idx] && self.ss_gated_idle_first_pass[dst_idx] {
-                    self.launch_hold_pulse(src_idx, src_master);
+                continue;
+            }
+            // Tile_Control isolation: the destination absorbs the word at the boundary; the
+            // transfer does not happen.
+            if self.tiles[w.dst].isolation & w.isolation != 0 {
+                continue;
+            }
+            // A quiet switch on either side holds the word one cycle (`quiet_hold`).
+            let held_out = self.holds_crossing(w.src, Crossing::OutOf);
+            let held_in = self.holds_crossing(w.dst, Crossing::Into(w.slave));
+            if held_out || held_in {
+                if held_out {
+                    self.note_hold(w.src);
                 }
-                // Record enacted hop when recorder is enabled.
-                // This branch is compiled away (zero cost) when hop_recorder is None.
-                if let Some(rec) = &mut self.hop_recorder {
-                    let src_kind = self.tiles[src_idx].stream_switch.masters[src_master]
-                        .port_type
-                        .as_kind_str()
-                        .to_owned();
-                    let dst_kind = self.tiles[dst_idx].stream_switch.slaves[dst_slave]
-                        .port_type
-                        .as_kind_str()
-                        .to_owned();
-                    rec.push((
-                        PortRef {
-                            col: src_col,
-                            row: src_row,
-                            port: src_master as u8,
-                            dir: PortDir::Master,
-                            kind: src_kind,
-                        },
-                        PortRef {
-                            col: dst_col,
-                            row: dst_row,
-                            port: dst_slave as u8,
-                            dir: PortDir::Slave,
-                            kind: dst_kind,
-                        },
-                    ));
+                if held_in {
+                    self.note_hold(w.dst);
                 }
-
-                if ROUTE_LATENCY_PER_HOP == 0 {
-                    // No wire latency: the word lands in the neighbour's slave this cycle
-                    // (admission above checked its slot).
-                    let pushed =
-                        self.tiles[dst_idx].stream_switch.slaves[dst_slave].push_with_tlast(data, tlast);
-                    debug_assert!(pushed, "an admitted inter-tile word was refused");
-                    words_transferred += 1;
-                    continue;
-                }
-                self.inter_tile_pipeline.push(InFlightWord {
-                    dst_tile_idx: dst_idx,
-                    dst_slave_idx: dst_slave,
-                    data,
-                    tlast,
-                    cycles_remaining: ROUTE_LATENCY_PER_HOP,
-                });
-                log::debug!(
-                    "InterTile: ({},{}) master[{}] -> pipeline({}) -> ({},{}) slave[{}] = 0x{:08X}{} delay={}cy",
-                    src_col, src_row, src_master, ROUTE_LATENCY_PER_HOP,
-                    dst_col, dst_row, dst_slave, data,
-                    if tlast { " TLAST" } else { "" },
-                    ROUTE_LATENCY_PER_HOP,
-                );
+                continue;
+            }
+            let (data, tlast) = self.tiles[w.src].stream_switch.masters[w.master]
+                .pop_with_tlast()
+                .expect("peeked");
+            let pushed = self.tiles[w.dst].stream_switch.slaves[w.slave].push_with_tlast(data, tlast);
+            debug_assert!(pushed, "a ready slave refused an inter-tile word");
+            words_transferred += 1;
+            // Record the enacted hop when the recorder is enabled (zero cost when it is `None`).
+            if let Some(rec) = &mut self.hop_recorder {
+                let (src, dst) = (&self.tiles[w.src], &self.tiles[w.dst]);
+                rec.push((
+                    PortRef {
+                        col: src.col,
+                        row: src.row,
+                        port: w.master as u8,
+                        dir: PortDir::Master,
+                        kind: src.stream_switch.masters[w.master].port_type.as_kind_str().to_owned(),
+                    },
+                    PortRef {
+                        col: dst.col,
+                        row: dst.row,
+                        port: w.slave as u8,
+                        dir: PortDir::Slave,
+                        kind: dst.stream_switch.slaves[w.slave].port_type.as_kind_str().to_owned(),
+                    },
+                ));
             }
         }
-
-        for i in held_src {
-            self.note_hold(i);
-        }
+        self.wires = Some(wires);
         words_transferred
     }
 
-    /// Advance the inter-tile pipeline by one cycle.
-    ///
-    /// Called at the start of `propagate_inter_tile()`. Decrements countdown
-    /// timers and delivers words that have completed their traversal.
-    /// Returns the number of words delivered.
-    fn advance_inter_tile_pipeline(&mut self) -> usize {
-        let mut delivered = 0;
-        let mut i = 0;
-
-        while i < self.inter_tile_pipeline.len() {
-            let word = &mut self.inter_tile_pipeline[i];
-            if word.cycles_remaining > 0 {
-                word.cycles_remaining -= 1;
-            }
-
-            if word.cycles_remaining == 0 {
-                // Try to deliver to destination slave
-                let dst_idx = word.dst_tile_idx;
-                let dst_slave = word.dst_slave_idx;
-
-                if dst_slave < self.tiles[dst_idx].stream_switch.slaves.len()
-                    && self.tiles[dst_idx].stream_switch.slaves[dst_slave].can_accept()
+    /// Every inter-tile wire of the array (see `propagate_inter_tile` for the port mappings). The
+    /// wire has no latency (`INTER_TILE_HOP_LATENCY` 0, measured): it is a stage boundary.
+    fn build_wires(&self) -> Vec<Wire> {
+        use crate::device::tile::isolation as iso;
+        const _: () = assert!(
+            xdna_archspec::aie2::timing::INTER_TILE_HOP_LATENCY == 0,
+            "an inter-tile wire with latency would be a stage of its own"
+        );
+        let mut wires = Vec::new();
+        let mut join = |src: usize, m0: usize, dst: usize, s0: usize, count: usize, isolation: u8| {
+            for i in 0..count {
+                let (master, slave) = (m0 + i, s0 + i);
+                if master < self.tiles[src].stream_switch.masters.len()
+                    && slave < self.tiles[dst].stream_switch.slaves.len()
                 {
-                    let data = word.data;
-                    let tlast = word.tlast;
-                    self.tiles[dst_idx].stream_switch.slaves[dst_slave].push_with_tlast(data, tlast);
-                    self.inter_tile_pipeline.remove(i);
-                    delivered += 1;
-                    // Don't increment i -- remove shifted later elements down
-                } else {
-                    // Destination can't accept -- word stays in pipeline (backpressure).
-                    // It will be retried next cycle with cycles_remaining still at 0.
-                    i += 1;
+                    wires.push(Wire { src, master, dst, slave, isolation });
                 }
-            } else {
-                i += 1;
+            }
+        };
+        let span = |start: u8, end: u8| (start as usize, (end - start + 1) as usize);
+        for col in self.tile_col_start..self.cols {
+            for row in 0..self.rows {
+                if !self.arch.is_valid_tile(col, row) {
+                    continue;
+                }
+                let idx = self.tile_index(col, row);
+                let kind = self.tiles[idx].tile_kind;
+                // North masters -> South slaves of the tile above: incoming-from-south there.
+                if row + 1 < self.rows && self.arch.is_valid_tile(col, row + 1) {
+                    let above = self.tile_index(col, row + 1);
+                    let ports = match (kind, self.tiles[above].tile_kind) {
+                        (TileKind::ShimNoc | TileKind::ShimPl, TileKind::Mem) => Some((
+                            span(shim::NORTH_MASTER_START, shim::NORTH_MASTER_END),
+                            mem_tile::SOUTH_SLAVE_START,
+                        )),
+                        (TileKind::Mem, TileKind::Compute) => Some((
+                            span(mem_tile::NORTH_MASTER_START, mem_tile::NORTH_MASTER_END),
+                            compute::SOUTH_SLAVE_START,
+                        )),
+                        (TileKind::Compute, TileKind::Compute) => Some((
+                            span(compute::NORTH_MASTER_START, compute::NORTH_MASTER_END),
+                            compute::SOUTH_SLAVE_START,
+                        )),
+                        _ => None,
+                    };
+                    if let Some(((m0, n), s0)) = ports {
+                        join(idx, m0, above, s0 as usize, n, iso::SOUTH);
+                    }
+                }
+                // South masters -> North slaves of the tile below: incoming-from-north there. The
+                // Compute South master's destination depends on the tile below (memtile North slave
+                // 13, compute North slave 15); `route_graph::inter_tile_dest` mirrors this.
+                if row > 0 && self.arch.is_valid_tile(col, row - 1) {
+                    let below = self.tile_index(col, row - 1);
+                    let ports = match (kind, self.tiles[below].tile_kind) {
+                        (TileKind::Mem, TileKind::ShimNoc | TileKind::ShimPl) => Some((
+                            span(mem_tile::SOUTH_MASTER_START, mem_tile::SOUTH_MASTER_END),
+                            shim::NORTH_SLAVE_START,
+                        )),
+                        (TileKind::Compute, TileKind::Mem) => Some((
+                            span(compute::SOUTH_MASTER_START, compute::SOUTH_MASTER_END),
+                            mem_tile::NORTH_SLAVE_START,
+                        )),
+                        (TileKind::Compute, TileKind::Compute) => Some((
+                            span(compute::SOUTH_MASTER_START, compute::SOUTH_MASTER_END),
+                            compute::NORTH_SLAVE_START,
+                        )),
+                        _ => None,
+                    };
+                    if let Some(((m0, n), s0)) = ports {
+                        join(idx, m0, below, s0 as usize, n, iso::NORTH);
+                    }
+                }
+                // East masters -> West slaves of the tile to the right (same-type adjacency only;
+                // memtiles have no East/West): incoming-from-west there.
+                if col + 1 < self.cols && self.arch.is_valid_tile(col + 1, row) {
+                    let right = self.tile_index(col + 1, row);
+                    let ports = match (kind, self.tiles[right].tile_kind) {
+                        (TileKind::Compute, TileKind::Compute) => Some((
+                            span(compute::EAST_MASTER_START, compute::EAST_MASTER_END),
+                            compute::WEST_SLAVE_START,
+                        )),
+                        (TileKind::ShimNoc | TileKind::ShimPl, TileKind::ShimNoc | TileKind::ShimPl) => Some(
+                            (span(shim::EAST_MASTER_START, shim::EAST_MASTER_END), shim::WEST_SLAVE_START),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(((m0, n), s0)) = ports {
+                        join(idx, m0, right, s0 as usize, n, iso::WEST);
+                    }
+                }
+                // West masters -> East slaves of the tile to the left: incoming-from-east there.
+                if col > self.tile_col_start && self.arch.is_valid_tile(col - 1, row) {
+                    let left = self.tile_index(col - 1, row);
+                    let ports = match (kind, self.tiles[left].tile_kind) {
+                        (TileKind::Compute, TileKind::Compute) => Some((
+                            span(compute::WEST_MASTER_START, compute::WEST_MASTER_END),
+                            compute::EAST_SLAVE_START,
+                        )),
+                        (TileKind::ShimNoc | TileKind::ShimPl, TileKind::ShimNoc | TileKind::ShimPl) => Some(
+                            (span(shim::WEST_MASTER_START, shim::WEST_MASTER_END), shim::EAST_SLAVE_START),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(((m0, n), s0)) = ports {
+                        join(idx, m0, left, s0 as usize, n, iso::EAST);
+                    }
+                }
             }
         }
-
-        delivered
-    }
-
-    /// Count words already in the inter-tile pipeline that target a given
-    /// destination slave. Inter-tile admission counts them against the slave's
-    /// capacity: a word on the wire holds a slot of the slave it is bound for.
-    /// Empty at the measured wire latency of 0.
-    pub(crate) fn inflight_to(&self, dst_idx: usize, dst_slave: usize) -> usize {
-        self.inter_tile_pipeline
-            .iter()
-            .filter(|w| w.dst_tile_idx == dst_idx && w.dst_slave_idx == dst_slave)
-            .count()
-    }
-
-    /// Total in-flight crossing words destined for a tile (any slave port),
-    /// with the count still in transit (`cycles_remaining > 0`) vs landed-this-
-    /// cycle. Inspection-only for the per-stage cascade probe
-    /// (`XDNA_EMU_STAGE_PROBE`): shows how much the inter-tile delay line holds
-    /// between a stalled consumer and its upstream producer.
-    pub fn inflight_to_tile(&self, col: u8, row: u8) -> (usize, usize) {
-        let dst = self.tile_index(col, row);
-        let total = self.inter_tile_pipeline.iter().filter(|w| w.dst_tile_idx == dst).count();
-        let in_transit = self
-            .inter_tile_pipeline
-            .iter()
-            .filter(|w| w.dst_tile_idx == dst && w.cycles_remaining > 0)
-            .count();
-        (total, in_transit)
+        wires
     }
 }
 
@@ -1911,6 +1446,14 @@ mod isolation_tests {
     use crate::device::tile::isolation as iso;
     use xdna_archspec::aie2::stream_switch::compute as compute_ranges;
 
+    /// One cycle of the inter-tile wires alone: every port latches its stages' readies, then the wires move.
+    fn cross_wires(array: &mut TileArray) {
+        for tile in &mut array.tiles {
+            tile.stream_switch.begin_routing_cycle();
+        }
+        array.propagate_inter_tile();
+    }
+
     /// Helper: push one word with TLAST to the source tile's east-master
     /// port at index `compute::EAST_MASTER_START` and return the master/
     /// slave indices the test expects to use.
@@ -1918,7 +1461,8 @@ mod isolation_tests {
         let master_idx = compute_ranges::EAST_MASTER_START as usize;
         let slave_idx = compute_ranges::WEST_SLAVE_START as usize;
         let src_idx = array.tile_index(src_col, src_row);
-        let pushed = array.tiles[src_idx].stream_switch.masters[master_idx].push_with_tlast(0xDEADBEEF, true);
+        let pushed =
+            array.tiles[src_idx].stream_switch.masters[master_idx].preload_with_tlast(0xDEADBEEF, true);
         assert!(pushed, "test setup: src east-master must accept the seed word");
         (master_idx, slave_idx)
     }
@@ -1933,11 +1477,11 @@ mod isolation_tests {
         let (src_col, src_row) = (1u8, 2u8); // compute tile
         let (master_idx, _slave_idx) = seed_east_to_west_word(&mut array, src_col, src_row);
 
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
 
         let src_idx = array.tile_index(src_col, src_row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "source east master must drain into pipeline when no isolation"
         );
     }
@@ -1952,11 +1496,11 @@ mod isolation_tests {
         array.tiles[dst_idx].isolation = iso::WEST;
 
         let (master_idx, _slave_idx) = seed_east_to_west_word(&mut array, src_col, src_row);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
 
         let src_idx = array.tile_index(src_col, src_row);
         assert_eq!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.len(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].occupancy(),
             1,
             "source east master must retain word when dst is isolated from west"
         );
@@ -1973,11 +1517,11 @@ mod isolation_tests {
         array.tiles[dst_idx].isolation = iso::NORTH | iso::SOUTH | iso::EAST;
 
         let (master_idx, _slave_idx) = seed_east_to_west_word(&mut array, src_col, src_row);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
 
         let src_idx = array.tile_index(src_col, src_row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "WEST is the only bit that gates east-to-west; others must not block"
         );
     }
@@ -1988,7 +1532,8 @@ mod isolation_tests {
     /// caller only inspects the source FIFO drain state.
     fn seed_master_word(array: &mut TileArray, col: u8, row: u8, master_idx: usize) -> usize {
         let src_idx = array.tile_index(col, row);
-        let pushed = array.tiles[src_idx].stream_switch.masters[master_idx].push_with_tlast(0xCAFEBABE, true);
+        let pushed =
+            array.tiles[src_idx].stream_switch.masters[master_idx].preload_with_tlast(0xCAFEBABE, true);
         assert!(pushed, "test setup: master[{master_idx}] must accept the seed word");
         master_idx
     }
@@ -2006,19 +1551,19 @@ mod isolation_tests {
 
         // Without isolation: drains.
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         let src_idx = array.tile_index(col, src_row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "baseline: north-bound must drain when dst is unisolated"
         );
 
         // With dst.SOUTH set: blocked.
         array.tiles[dst_idx].isolation = iso::SOUTH;
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         assert_eq!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.len(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].occupancy(),
             1,
             "north-bound must be blocked by dst.SOUTH"
         );
@@ -2035,18 +1580,18 @@ mod isolation_tests {
         let master_idx = compute_ranges::SOUTH_MASTER_START as usize;
 
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         let src_idx = array.tile_index(col, src_row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "baseline: south-bound must drain when dst is unisolated"
         );
 
         array.tiles[dst_idx].isolation = iso::NORTH;
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         assert_eq!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.len(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].occupancy(),
             1,
             "south-bound must be blocked by dst.NORTH"
         );
@@ -2067,19 +1612,19 @@ mod isolation_tests {
 
         // Baseline: drains when shim is unisolated.
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         let src_idx = array.tile_index(col, src_row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "baseline: memtile->shim south-bound must drain when shim is unisolated"
         );
 
         // With shim.NORTH set: blocked.
         array.tiles[dst_idx].isolation = iso::NORTH;
         seed_master_word(&mut array, col, src_row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         assert_eq!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.len(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].occupancy(),
             1,
             "memtile->shim south-bound must be blocked by shim.NORTH"
         );
@@ -2096,18 +1641,18 @@ mod isolation_tests {
         let master_idx = compute_ranges::WEST_MASTER_START as usize;
 
         seed_master_word(&mut array, src_col, row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         let src_idx = array.tile_index(src_col, row);
         assert!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.is_empty(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].is_empty(),
             "baseline: west-bound must drain when dst is unisolated"
         );
 
         array.tiles[dst_idx].isolation = iso::EAST;
         seed_master_word(&mut array, src_col, row, master_idx);
-        array.propagate_inter_tile();
+        cross_wires(&mut array);
         assert_eq!(
-            array.tiles[src_idx].stream_switch.masters[master_idx].fifo.len(),
+            array.tiles[src_idx].stream_switch.masters[master_idx].occupancy(),
             1,
             "west-bound must be blocked by dst.EAST"
         );
@@ -2141,7 +1686,7 @@ mod shim_mm2s_route_tests {
         array.route_dma_to_tile_switches();
 
         assert!(
-            array.tiles[idx].stream_switch.slaves[south3].fifo.is_empty(),
+            array.tiles[idx].stream_switch.slaves[south3].is_empty(),
             "MM2S data must not enter South3 without a Mux DMA select"
         );
         assert!(

@@ -69,33 +69,6 @@ fn reset_column_clears_nonshim_state_preserves_memory_and_isolates_columns() {
         t.core.pc = 0x111;
         t.locks[0].value = 5;
     }
-    let reset_dst = array.tile_index(2, 2);
-    let reset_col_shim = array.tile_index(2, 0);
-    let live_dst = array.tile_index(1, 2);
-    array.inter_tile_pipeline.extend([
-        InFlightWord {
-            dst_tile_idx: reset_dst,
-            dst_slave_idx: 0,
-            data: 0x2222,
-            tlast: false,
-            cycles_remaining: 0,
-        },
-        InFlightWord {
-            dst_tile_idx: reset_col_shim,
-            dst_slave_idx: 0,
-            data: 0x2200,
-            tlast: false,
-            cycles_remaining: 0,
-        },
-        InFlightWord {
-            dst_tile_idx: live_dst,
-            dst_slave_idx: 0,
-            data: 0x1111,
-            tlast: false,
-            cycles_remaining: 0,
-        },
-    ]);
-
     array.reset_column(2);
 
     // Column 2 non-shim tiles: state cleared, memory preserved.
@@ -108,18 +81,6 @@ fn reset_column_clears_nonshim_state_preserves_memory_and_isolates_columns() {
     // Other column untouched.
     assert_eq!(array.get(1, 2).unwrap().core.pc, 0x111, "other column core untouched");
     assert_eq!(array.get(1, 2).unwrap().locks[0].value, 5, "other column lock untouched");
-    assert_eq!(
-        array.inter_tile_pipeline.iter().map(|word| word.data).collect::<Vec<_>>(),
-        [0x2200, 0x1111],
-        "column reset must discard only traffic targeting reset tiles",
-    );
-
-    array.reset_shim(2);
-    assert_eq!(
-        array.inter_tile_pipeline.iter().map(|word| word.data).collect::<Vec<_>>(),
-        [0x1111],
-        "shim reset must discard traffic targeting only that shim",
-    );
 }
 
 #[test]
@@ -308,7 +269,7 @@ fn module_gate_skips_ss_when_ss_module_gated() {
 
     // The word must still be in the slave FIFO.
     assert!(
-        !array.tiles[idx].stream_switch.slaves[0].fifo.is_empty(),
+        !array.tiles[idx].stream_switch.slaves[0].is_empty(),
         "word must remain in slave FIFO when SS is gated"
     );
 }
@@ -485,20 +446,10 @@ fn test_handle_read_registers_injects_response() {
         "pending buffer should have header + 4 data words"
     );
 
-    // Drain into FIFO. With AM020-spec FIFO depth (4 x 32-bit words on
-    // local slave ports), only 4 of the 5 response words fit in one
-    // drain pass; the 5th stays pending until the FIFO drains.
-    let injected1 = array.drain_ctrl_responses();
-    assert_eq!(injected1, 4, "first drain fills the 4-deep slave FIFO");
-    assert_eq!(
-        array.tile(col, row).pending_ctrl_response.len(),
-        1,
-        "one word left pending after first drain"
-    );
-
-    // Pop and verify the stream header
-    let slave = array.tile_mut(col, row).stream_switch.slave_mut(ctrl_slave_idx).unwrap();
-    let (header_word, header_tlast) = slave.pop_with_tlast().unwrap();
+    // The response leaves the queue one word a cycle into the TileCtrl slave port.
+    let words = ctrl_response_words(&mut array, col, row);
+    assert_eq!(words.len(), 5, "header + 4 data words");
+    let (header_word, header_tlast) = words[0];
     assert!(!header_tlast, "header should not have TLAST");
 
     let (decoded, parity_ok) = PacketHeader::decode(header_word);
@@ -507,32 +458,29 @@ fn test_handle_read_registers_injects_response() {
     assert_eq!(decoded.src_col, col, "src_col should match tile column");
     assert_eq!(decoded.src_row, row, "src_row should match tile row");
 
-    // Pop the first three data words (no TLAST yet -- the 4th data word
-    // is still in pending_ctrl_response, waiting on FIFO space).
-    for (i, &expected) in values.iter().take(3).enumerate() {
-        let slave = array.tile_mut(col, row).stream_switch.slave_mut(ctrl_slave_idx).unwrap();
-        let (data, tlast) = slave.pop_with_tlast().unwrap();
+    for (i, &expected) in values.iter().enumerate() {
+        let (data, tlast) = words[1 + i];
         assert_eq!(data, expected, "data word {} should match register value", i);
-        assert!(!tlast, "TLAST should not appear before the final data word");
+        assert_eq!(tlast, i == 3, "TLAST accompanies the final data word only");
     }
+    assert!(array.tile(col, row).pending_ctrl_response.is_empty());
+}
 
-    // FIFO is empty; pending still has the last word. Re-drain to inject it.
-    let injected2 = array.drain_ctrl_responses();
-    assert_eq!(injected2, 1, "second drain injects the final data word");
-    assert!(
-        array.tile(col, row).pending_ctrl_response.is_empty(),
-        "pending buffer should be empty after second drain"
-    );
-
-    // Pop the final data word -- carries TLAST.
-    let slave = array.tile_mut(col, row).stream_switch.slave_mut(ctrl_slave_idx).unwrap();
-    let (data, tlast) = slave.pop_with_tlast().unwrap();
-    assert_eq!(data, values[3], "final data word should match register value");
-    assert!(tlast, "TLAST must accompany the final data word");
-
-    // FIFO should be empty now
-    let slave = array.tile(col, row).stream_switch.slave(ctrl_slave_idx).unwrap();
-    assert_eq!(slave.fifo_level(), 0, "FIFO should be empty after draining");
+/// The words a tile's queued control response puts through its TileCtrl slave port, taking each as
+/// it reaches the port's output (nothing routes the port on).
+fn ctrl_response_words(array: &mut TileArray, col: u8, row: u8) -> Vec<(u32, bool)> {
+    let idx = array.tile(col, row).stream_switch.tile_ctrl_slave_port().unwrap();
+    let mut words = Vec::new();
+    for _ in 0..20 {
+        array.tile_mut(col, row).stream_switch.begin_routing_cycle();
+        assert!(array.drain_ctrl_responses() <= 1, "one word a cycle");
+        let slave = array.tile_mut(col, row).stream_switch.slave_mut(idx).unwrap();
+        slave.advance();
+        if let Some(w) = slave.pop_with_tlast() {
+            words.push(w);
+        }
+    }
+    words
 }
 
 /// OP_READ with count=1: queue + drain produces header + 1 data word,
@@ -550,21 +498,11 @@ fn test_handle_read_registers_single_word() {
     let ok = array.handle_read_registers(col, row, offset, 1, 0);
     assert!(ok);
 
-    // Drain response into FIFO
-    let injected = array.drain_ctrl_responses();
-    assert_eq!(injected, 2, "header + 1 data word should fit in one drain");
-
-    let ctrl_idx = array.tile(col, row).stream_switch.tile_ctrl_slave_port().unwrap();
-    let slave = array.tile(col, row).stream_switch.slave(ctrl_idx).unwrap();
-    assert_eq!(slave.fifo_level(), 2, "header + 1 data word");
-
-    // Pop header (no TLAST)
-    let slave = array.tile_mut(col, row).stream_switch.slave_mut(ctrl_idx).unwrap();
-    let (_, h_tlast) = slave.pop_with_tlast().unwrap();
+    let words = ctrl_response_words(&mut array, col, row);
+    assert_eq!(words.len(), 2, "header + 1 data word");
+    let (_, h_tlast) = words[0];
     assert!(!h_tlast, "header should not have TLAST when count > 0");
-
-    // Pop data word (with TLAST)
-    let (data, d_tlast) = slave.pop_with_tlast().unwrap();
+    let (data, d_tlast) = words[1];
     assert_eq!(data, expected);
     assert!(d_tlast, "single data word should have TLAST");
 }
@@ -833,7 +771,7 @@ fn s2mm_backpressure_needs_a_beat_on_offer_not_just_a_full_fifo() {
 
     // The producer is done: nothing is queued at any master port of this tile.
     for m in &mut array.tiles[idx].stream_switch.masters {
-        assert!(m.fifo.is_empty(), "fixture: no beat may be on offer");
+        assert!(m.is_empty(), "fixture: no beat may be on offer");
     }
 
     array.step_data_movement(&mut host);
@@ -897,7 +835,7 @@ fn inter_tile_wire_backpressures_source_when_dest_cannot_drain() {
     let src_master = compute::SOUTH_MASTER_START as usize;
     let dst_idx = array.tile_index(src_col, src_row - 1); // mem tile at row 1
     let dst_slave = mem_tile::NORTH_SLAVE_START as usize;
-    let cap = array.tiles[dst_idx].stream_switch.slaves[dst_slave].fifo_capacity;
+    let cap = array.tiles[dst_idx].stream_switch.slaves[dst_slave].capacity();
 
     let src_idx = array.tile_index(src_col, src_row);
     let crossing_depth = cap;
@@ -913,16 +851,14 @@ fn inter_tile_wire_backpressures_source_when_dest_cannot_drain() {
 
         array.step_data_movement(&mut host);
 
-        let buffered = array.tiles[dst_idx].stream_switch.slaves[dst_slave].fifo.len();
-        let inflight = array.inflight_to(dst_idx, dst_slave);
-        let committed = buffered + inflight;
+        // The wire stores nothing: what crossed is in the slave.
+        let committed = array.tiles[dst_idx].stream_switch.slaves[dst_slave].occupancy();
         max_committed = max_committed.max(committed);
         assert!(
             committed <= crossing_depth,
-            "step {}: inter-tile crossing over-absorbed past depth: buffered={} inflight={} depth={}",
+            "step {}: inter-tile crossing over-absorbed past depth: buffered={} depth={}",
             step,
-            buffered,
-            inflight,
+            committed,
             crossing_depth
         );
     }
@@ -938,7 +874,7 @@ fn inter_tile_wire_backpressures_source_when_dest_cannot_drain() {
     // the master FIFO accumulates. Verify the master is non-empty, proving the
     // backpressure chain reached the producer.
     assert!(
-        !array.tiles[src_idx].stream_switch.masters[src_master].fifo.is_empty(),
+        !array.tiles[src_idx].stream_switch.masters[src_master].is_empty(),
         "source master fully drained -- backpressure did not hold"
     );
 }
@@ -1004,9 +940,9 @@ fn inter_tile_crossing_flows_when_dest_drains() {
     // A steadily-draining destination must let the source flow continuously: the
     // source master must not back up (the producer keeps up)...
     assert!(
-        array.tiles[src_idx].stream_switch.masters[src_master].fifo.len() <= 1,
+        array.tiles[src_idx].stream_switch.masters[src_master].occupancy() <= 1,
         "draining destination backpressured the source: master holds {} words",
-        array.tiles[src_idx].stream_switch.masters[src_master].fifo.len()
+        array.tiles[src_idx].stream_switch.masters[src_master].occupancy()
     );
     // ...and once the pipeline is full it must deliver at ~1 word/cycle (NOT a
     // depth-capped burst). Allow a couple cycles of slack for boundary effects.
@@ -1026,9 +962,10 @@ fn inter_tile_crossing_flows_when_dest_drains() {
 #[test]
 fn core_stream_output_waits_in_its_buffer_when_the_core_slave_port_is_full() {
     let mut array = TileArray::npu1();
+    array.clock_mut().ungate_all();
     let mut host = HostMemory::new();
     let idx = array.tile_index(1, 2);
-    let capacity = array.tiles[idx].stream_switch.slaves[0].fifo_capacity;
+    let capacity = array.tiles[idx].stream_switch.slaves[0].capacity();
     // no route: the slave port can only fill, never drain
     for w in 0..(capacity as u32 + 6) {
         array.tiles[idx].push_stream_output_beat(0, 0xA000 + w, w == capacity as u32 + 5);
@@ -1037,9 +974,9 @@ fn core_stream_output_waits_in_its_buffer_when_the_core_slave_port_is_full() {
         array.step_data_movement(&mut host);
     }
     let slave = &array.tiles[idx].stream_switch.slaves[0];
-    assert_eq!(slave.fifo.len(), capacity, "the slave port filled");
+    assert_eq!(slave.occupancy(), capacity, "the slave port filled");
     assert_eq!(array.tiles[idx].stream_output_len(0), 6, "the rest waits, none dropped");
-    let first: Vec<u32> = slave.fifo.iter().copied().collect();
+    let first: Vec<u32> = slave.words().map(|(w, _)| w).collect();
     assert_eq!(first, (0..capacity as u32).map(|w| 0xA000 + w).collect::<Vec<_>>(), "in order");
 }
 
@@ -1068,9 +1005,8 @@ fn core_stream_input_is_bounded_and_backpressures_the_switch() {
     // nothing was lost: every word sent is in the input buffer or still in flight upstream
     let sw = &array.tiles[idx].stream_switch;
     let in_flight = array.tiles[idx].stream_output_len(0)
-        + sw.slaves.iter().map(|p| p.fifo.len()).sum::<usize>()
-        + sw.masters.iter().map(|p| p.fifo.len()).sum::<usize>()
-        + sw.switch_pipeline.len();
+        + sw.slaves.iter().map(|p| p.occupancy()).sum::<usize>()
+        + sw.masters.iter().map(|p| p.occupancy()).sum::<usize>();
     assert_eq!(held + in_flight, sent as usize, "every word is accounted for");
     // reading frees the buffer and the stream resumes, in order
     let first = array.tiles[idx].pop_stream_input_beat(0).unwrap().0;
@@ -1154,11 +1090,7 @@ fn test_ctrl_packet_read_of_a_dma_status_register_returns_the_channel_status() {
         let live = array.dma_engine(col, row).unwrap().get_channel_status(channel);
         assert_ne!(live, 0, "row {row}: the channel has a visible status");
         assert!(array.handle_read_registers(col, row, status_offset, 1, 0));
-        array.drain_ctrl_responses();
-        let ctrl_idx = array.tile(col, row).stream_switch.tile_ctrl_slave_port().unwrap();
-        let slave = array.tile_mut(col, row).stream_switch.slave_mut(ctrl_idx).unwrap();
-        slave.pop_with_tlast().unwrap();
-        let (data, _) = slave.pop_with_tlast().unwrap();
+        let (data, _) = ctrl_response_words(&mut array, col, row)[1];
         assert_eq!(data, live, "row {row}");
     }
 }
@@ -1528,15 +1460,27 @@ mod gate_wake {
                 "idle counter of ({col},{row}) before the push"
             );
         }
+        // The words enter at their source, through the source's own slave port: the trace unit of the
+        // start tile, or the shim's DMA MM2S 0 through the mux.
         let (scol, srow, sport) = route.start;
+        let sidx = array.tile_index(scol, srow);
+        let header = PacketHeader::new(1, scol, srow).with_type(PacketType::Trace).encode();
+        let words = [(header, false), (0xDEAD_BEEF, true)];
         if sport == SHIM_DMA_SLAVE && srow == 0 {
             // what the shim mux programming records for MM2S 0 (`Tile::shim_mux_mm2s_slaves`)
             array.tile_mut(scol, srow).shim_mux_mm2s_slaves[0] = Some(SHIM_DMA_SLAVE);
+            let mm2s0 = array.dma_engines[sidx].s2mm_channel_count() as u8;
+            let queue = words.iter().map(|&(data, tlast)| crate::device::dma::StreamData {
+                data,
+                tlast,
+                channel: mm2s0,
+            });
+            array.dma_engines[sidx].prepend_stream_out_for_channel(mm2s0, queue.collect());
+        } else if srow == 1 {
+            array.tiles[sidx].mem_trace.queue_words(&words);
+        } else {
+            array.tiles[sidx].core_trace.queue_words(&words);
         }
-        let sidx = array.tile_index(scol, srow);
-        let header = PacketHeader::new(1, scol, srow).with_type(PacketType::Trace).encode();
-        array.tiles[sidx].stream_switch.slaves[sport].push_with_tlast(header, false);
-        array.tiles[sidx].stream_switch.slaves[sport].push_with_tlast(0xDEAD_BEEF, true);
         let &(lcol, lrow, _, lmaster) = route.hops.last().unwrap();
         let lidx = array.tile_index(lcol, lrow);
         for step in 1..=40 {
@@ -1609,9 +1553,10 @@ mod gate_wake {
 // period holds the stream's first word one cycle. The source switch's hold is the MM2S port's own: the port
 // cannot send the first word in the cycle it offers it. The hold of the switch k hops out reaches the port as a
 // one-cycle stall at the stream's slot 8k (the port's cycle first word + 8k, later by every cycle the port has
-// stalled since), passed back hop by hop; a stall whose slot finds the port with nothing to send (the stream's
-// idle cycle) costs nothing. A word parked in a quiet switch is not activity, and the
-// parked word's restart is held the same way (sw: the own-tile S2MM restart).
+// stalled since); a stall whose slot finds the port with nothing to send (the stream's idle cycle) costs nothing.
+// The model holds the word at the switch's port boundary only (`quiet_hold`); the slot 8k is the register slices'
+// back-pressure, a stage a cycle over 4k stages of 2 words. A word parked in a quiet switch is not activity, and
+// the parked word's restart is held the same way (sw: the own-tile S2MM restart).
 
 mod crossing_hold {
     use super::*;
@@ -1778,17 +1723,6 @@ mod crossing_hold {
     /// `north_packet_stream`'s port beats, and the steps at which the receiver's DMA master passed a word to its
     /// S2MM (the packet without its header).
     fn north_packet_run(bds: &[u32], receiver: u8, quiet: &[u8], packet: &[u8]) -> (Vec<u32>, Vec<u32>) {
-        let (beats, arrivals, _) = north_packet_run_with_drain_holds(bds, receiver, quiet, packet);
-        (beats, arrivals)
-    }
-
-    /// `north_packet_run`, and the most drain holds (`parked_drain`) queued at once after the GO release.
-    fn north_packet_run_with_drain_holds(
-        bds: &[u32],
-        receiver: u8,
-        quiet: &[u8],
-        packet: &[u8],
-    ) -> (Vec<u32>, Vec<u32>, usize) {
         let mut array = TileArray::npu1();
         let mut host = HostMemory::new();
         array.clock_mut().ungate_all();
@@ -1850,10 +1784,9 @@ mod crossing_hold {
         array.tiles[src].locks[GO].value = 1;
         let total: u32 = bds.iter().map(|w| w + 1).sum();
         let payload: u32 = bds.iter().sum();
-        let (mut beats, mut arrivals, mut drain_holds) = (Vec::new(), Vec::new(), 0);
+        let (mut beats, mut arrivals) = (Vec::new(), Vec::new());
         for step in 0..400 {
             array.step_data_movement(&mut host);
-            drain_holds = drain_holds.max(array.drain_holds.len());
             if array.tiles[src].stream_switch.slaves[compute::DMA_SLAVE_START as usize].cycle_beat {
                 beats.push(step);
             }
@@ -1861,7 +1794,7 @@ mod crossing_hold {
                 arrivals.push(step);
             }
             if beats.len() == total as usize && arrivals.len() == payload as usize {
-                return (beats, arrivals, drain_holds);
+                return (beats, arrivals);
             }
         }
         panic!(
@@ -1949,9 +1882,7 @@ mod crossing_hold {
             (4, &[2, 3][..], &[2, 3][..], vec![4, 8, 12]),
             (5, &[3, 4][..], &[3][..], vec![8, 12, 16]),
         ] {
-            let (beats, arrivals, drain_holds) =
-                north_packet_run_with_drain_holds(&[40], receiver, quiet, packet);
-            assert_eq!(drain_holds, 0, "drain holds ({quiet:?}, {packet:?})");
+            let (beats, arrivals) = north_packet_run(&[40], receiver, quiet, packet);
             assert_eq!(stall_slots(&beats), slots, "source ({quiet:?}, {packet:?})");
             assert_eq!(
                 port_stalls(&arrivals),
@@ -2044,11 +1975,10 @@ mod parked_drain {
         (run.runs, run.words)
     }
 
-    /// What `drain_run` saw: the S2MM's starvation runs and words, and the most drain holds queued at once.
+    /// What `drain_run` saw: the S2MM's starvation runs and the words it got.
     struct Drain {
         runs: Vec<(u64, u64)>,
         words: usize,
-        drain_holds: usize,
     }
 
     /// `drain` with the switches of the rows in `packet` routing the stream through packet rules (the source's BD
@@ -2102,11 +2032,9 @@ mod parked_drain {
         let mut cycle = 1u64;
         array.set_dma_cycle(cycle);
         array.dma_engines[src].start_channel(mm2s0, 0).unwrap();
-        let mut drain_holds = 0;
         for _ in 0..park {
             array.set_dma_cycle(cycle);
             array.step_data_movement(&mut host);
-            drain_holds = drain_holds.max(array.drain_holds.len());
             cycle += 1;
         }
         let _ = array.dma_engines[s].drain_trace_events();
@@ -2120,7 +2048,6 @@ mod parked_drain {
         for _ in 0..(WORDS as u64 + 200) {
             array.set_dma_cycle(cycle);
             array.step_data_movement(&mut host);
-            drain_holds = drain_holds.max(array.drain_holds.len());
             if array.tiles[s].stream_switch.masters[SHIM_S2MM0_MASTER].cycle_beat {
                 words += 1;
             }
@@ -2138,7 +2065,7 @@ mod parked_drain {
             }
             cycle += 1;
         }
-        Drain { runs, words, drain_holds }
+        Drain { runs, words }
     }
 
     #[test]
@@ -2165,13 +2092,12 @@ mod parked_drain {
         assert_eq!(drain(2, QUIET, 100), (vec![], WORDS as usize));
     }
 
-    /// The boundary with the packet routes: the drain hold follows circuit routes only. A parked path with a
-    /// packet-routed switch at or below the memtile (the memtile's, the shim's, or both) queues no drain hold:
-    /// a packet-routed switch launches none for its own parked word, and a walk down from a circuit switch ends
-    /// at the packet-routed hop. Not modelled: silicon drains such a path with gaps too
-    /// (packet_flow_same_id_merge_3way: + 14, + 23 at its shim S2MM), the emulator without.
+    /// A parked path drains alike through circuit and packet routes: the gaps come from the quiet switches'
+    /// holds of their first parked word and the register slices between, whichever rules route the stream
+    /// (silicon: packet_flow_same_id_merge_3way, compute source through a packet-routed memtile, starves its
+    /// shim S2MM at START_TASK + 14 and + 23 like the circuit compute source).
     #[test]
-    fn a_parked_path_through_a_packet_route_drains_without_a_drain_hold() {
+    fn a_parked_path_through_a_packet_route_drains_like_a_circuit_one() {
         for (source_row, packet) in [
             (2, &[1u8][..]),
             (2, &[0][..]),
@@ -2179,44 +2105,43 @@ mod parked_drain {
             (2, &[0, 1, 2][..]),
             (1, &[0][..]),
             (1, &[1][..]),
+            (3, &[3][..]),
+            (3, &[2][..]),
         ] {
             let run = drain_run(source_row, QUIET, 400, packet);
             let header = !packet.contains(&0) as usize;
             let case = format!("source row {source_row}, packet rows {packet:?}");
-            assert_eq!(run.drain_holds, 0, "{case}");
+            let circuit = drain_run(source_row, QUIET, 400, &[]);
             assert_eq!(run.words, WORDS as usize + header, "{case}");
-            assert_eq!(run.runs, vec![], "{case}");
+            assert_eq!(run.runs, circuit.runs, "{case}");
         }
-    }
-
-    /// Below and beside a packet-routed switch the circuit switches keep their drain holds: the hold of every
-    /// circuit switch whose circuit route leads down to the S2MM, and only those. A source four switches up
-    /// (all circuit: + 14, + 23, + 32) loses its own switch's hold when that switch routes by packet rules, and
-    /// keeps the memtile's alone when the compute switch between does.
-    #[test]
-    fn a_packet_routed_switch_drops_only_the_holds_whose_walk_it_ends() {
-        let top = drain_run(3, QUIET, 400, &[3]);
-        assert_eq!((top.runs, top.words), (vec![(14, 1), (23, 1)], WORDS as usize + 1));
-        let middle = drain_run(3, QUIET, 400, &[2]);
-        assert_eq!((middle.runs, middle.words), (vec![(14, 1)], WORDS as usize + 1));
     }
 
     const GO: usize = 5;
 
+    /// What a lock-held compute S2MM's restart looks like, counted from its grant (the cycle its
+    /// STALLED_LOCK falls): the memtile North master's first beat after it, the cycles the compute
+    /// switch's DMA master passed the S2MM a word, and the S2MM's STREAM_STARVATION rises.
+    struct Restart {
+        memtile_beat: u64,
+        beats: Vec<u64>,
+        starved: Vec<u64>,
+    }
+
     /// The memtile-fed lock probe's path: the memtile's MM2S 0 feeds (COL, 2)'s S2MM 0, whose BD waits on lock GO
-    /// while the path fills and parks (its ingress takes words before the grant). Returns the cycles, counted from
-    /// the release, in which the compute switch's DMA master passed the S2MM a word.
-    fn lock_held_compute_drain(period: u8) -> Vec<u64> {
+    /// while the path fills and parks (its ingress takes words before the grant); the memtile and compute
+    /// switches' abort periods are `memtile` and `compute`.
+    fn lock_held_compute_restart(memtile: u8, compute_period: u8) -> Restart {
         let mut array = TileArray::npu1();
         let mut host = HostMemory::new();
         array.clock_mut().ungate_all();
-        for row in 1..=2 {
-            array.clock_mut().set_adaptive_abort_period(COL, row, period);
-        }
+        array.clock_mut().set_adaptive_abort_period(COL, 1, memtile);
+        array.clock_mut().set_adaptive_abort_period(COL, 2, compute_period);
         let m = array.tile_index(COL, 1);
+        let north = mem_tile::NORTH_MASTER_START as usize;
         array.tiles[m]
             .stream_switch
-            .configure_local_route(mem_tile::DMA_SLAVE_START as usize, mem_tile::NORTH_MASTER_START as usize);
+            .configure_local_route(mem_tile::DMA_SLAVE_START as usize, north);
         let c = array.tile_index(COL, 2);
         let master = compute::DMA_MASTER_START as usize;
         array.tiles[c]
@@ -2237,37 +2162,66 @@ mod parked_drain {
             array.step_data_movement(&mut host);
             cycle += 1;
         }
+        let _ = array.dma_engines[c].drain_trace_events();
         array.tiles[c].locks[GO].value = 1;
-        let mut beats = Vec::new();
-        for at in 0..(WORDS as u64 + 100) {
+        let (mut grant, mut memtile_beat, mut beats, mut starved) = (None, None, Vec::new(), Vec::new());
+        for _ in 0..(WORDS as u64 + 100) {
             array.set_dma_cycle(cycle);
             array.step_data_movement(&mut host);
+            if memtile_beat.is_none() && array.tiles[m].stream_switch.masters[north].cycle_beat {
+                memtile_beat = Some(cycle);
+            }
             if array.tiles[c].stream_switch.masters[master].cycle_beat {
-                beats.push(at);
+                beats.push(cycle);
+            }
+            for (at, e) in array.dma_engines[c].drain_trace_events() {
+                match e {
+                    EventType::DmaStalledLock { channel: 0, active: false } => grant = grant.or(Some(at)),
+                    EventType::DmaStreamStarvation { channel: 0, active: true } => starved.push(at),
+                    _ => {}
+                }
             }
             cycle += 1;
         }
-        beats
+        let g = grant.expect("the S2MM got its lock");
+        Restart {
+            memtile_beat: memtile_beat.expect("the memtile restarted") - g,
+            beats: beats.iter().map(|b| b - g).collect(),
+            starved: starved.iter().map(|s| s - g).collect(),
+        }
     }
 
-    /// Silicon (the memtile-fed lock probe, both switches quiet): the S2MM starves one cycle at the drain's slot 8
-    /// after the grant (+ 9). The S2MM took words while it was parked on its lock; the drain's slots count from its
-    /// first word after the park, not from that fill, so the memtile switch's hold lands eight words in.
+    /// The restart's gaps: cycles without a word between its first and last, counted from its first.
+    fn restart_gaps(beats: &[u64]) -> Vec<u64> {
+        (beats[0]..*beats.last().unwrap())
+            .filter(|c| !beats.contains(c))
+            .map(|c| c - beats[0])
+            .collect()
+    }
+
+    /// The quiet memtile's hold of its first parked word, seen at the compute S2MM: one gap after the 6
+    /// words parked between the memtile's master and the S2MM (compute South slave 2 stages + DMA master 1,
+    /// 2 words each). Silicon (turns_walkers, the memtile-fed S2MM 0 restarts): r6 g1 r42 in all 214 split
+    /// restarts, and a split exactly when the memtile switch saw no crossing for 128 cycles. With both switches
+    /// awake the restart has no gap.
     #[test]
-    fn a_lock_held_compute_s2mm_gets_the_memtile_switch_hold_eight_words_after_its_restart() {
-        let quiet = lock_held_compute_drain(QUIET);
-        let restart: Vec<u64> = quiet.iter().copied().filter(|&b| b > 0).collect();
-        let first = restart[0];
-        let gaps: Vec<u64> = (first..*restart.last().unwrap())
-            .filter(|c| !restart.contains(c))
-            .map(|c| c - first)
-            .collect();
-        assert_eq!(gaps, vec![8], "beats after the release: {quiet:?}");
-        let awake = lock_held_compute_drain(AWAKE);
-        let first_awake = awake.iter().copied().find(|&b| b > 0).unwrap();
-        let gaps_awake: Vec<u64> =
-            (first_awake..*awake.last().unwrap()).filter(|c| !awake.contains(c)).collect();
-        assert!(gaps_awake.is_empty(), "awake: {awake:?}");
+    fn a_lock_held_compute_s2mm_restart_has_a_gap_six_words_in_when_the_memtile_was_quiet() {
+        for compute_period in [QUIET, AWAKE] {
+            let r = lock_held_compute_restart(QUIET, compute_period);
+            assert_eq!(restart_gaps(&r.beats), vec![6], "compute period {compute_period}: {:?}", r.beats);
+        }
+        let awake = lock_held_compute_restart(AWAKE, AWAKE);
+        assert_eq!(restart_gaps(&awake.beats), Vec::<u64>::new(), "awake: {:?}", awake.beats);
+    }
+
+    /// Silicon (the same probes): the gap is a STREAM_STARVATION cycle at grant + 8 with only the memtile quiet,
+    /// + 9 with both. The stage model puts it one cycle later (+ 9 / + 10): no choice of the S2MM's first take
+    /// after its grant fits both these and the memtile beats above (the stage simulator found the same).
+    #[test]
+    #[ignore = "open row: the restart gap's starvation is one cycle late (grant + 9 / + 10 against + 8 / + 9)"]
+    fn the_restart_gap_starves_the_s2mm_at_grant_plus_8_or_9() {
+        assert!(lock_held_compute_restart(QUIET, AWAKE).starved.contains(&8));
+        assert!(lock_held_compute_restart(QUIET, QUIET).starved.contains(&9));
     }
 }
 
@@ -2384,7 +2338,6 @@ mod stage_separation {
 
     /// sc2: two hops, both far switches quiet, 32 words.
     #[test]
-    #[ignore = "the FIFO + countdown model gaps the source master with the slave"]
     fn two_quiet_hops_gap_the_source_master_once_and_the_hop_master_never() {
         let b = circuit_north(32, 4, &[3, 4]);
         assert_eq!(rg(&b.slave), "r8 g1 r8 g1 r16", "source slave");
@@ -2405,7 +2358,6 @@ mod stage_separation {
 
     /// c: one hop, source and far switch quiet.
     #[test]
-    #[ignore = "the FIFO + countdown model gaps the source master with the slave"]
     fn one_quiet_hop_gaps_the_source_slave_and_not_its_master() {
         let b = circuit_north(16, 3, &[2, 3]);
         assert_eq!(rg(&b.slave), "r8 g1 r8", "source slave");

@@ -2134,12 +2134,9 @@ mod tests {
     #[test]
     fn intra_tile_circuit_edge_from_local_route() {
         let mut tile = Tile::compute(1, 2);
-        tile.stream_switch.local_routes.push(LocalRoute {
-            slave_idx: 3,
-            master_idx: 7,
-            enabled: true,
-            latency: 3,
-        });
+        tile.stream_switch
+            .local_routes
+            .push(LocalRoute { slave_idx: 3, master_idx: 7, enabled: true });
         let edges = intra_tile_edges(&tile);
         let e = edges.iter().find(|e| e.kind == EdgeKind::Circuit).expect("circuit edge");
         assert_eq!(e.src.dir, PortDir::Slave);
@@ -2153,12 +2150,9 @@ mod tests {
     #[test]
     fn intra_tile_disabled_route_is_skipped() {
         let mut tile = Tile::compute(1, 2);
-        tile.stream_switch.local_routes.push(LocalRoute {
-            slave_idx: 3,
-            master_idx: 7,
-            enabled: false,
-            latency: 3,
-        });
+        tile.stream_switch
+            .local_routes
+            .push(LocalRoute { slave_idx: 3, master_idx: 7, enabled: false });
         assert!(intra_tile_edges(&tile).iter().all(|e| e.kind != EdgeKind::Circuit));
     }
 

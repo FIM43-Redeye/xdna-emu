@@ -22,7 +22,7 @@
 //! receiver's word time - 4. Chain position is the word clock's `seq` (the run's first BD is 0).
 //!
 //! Those rows were taken with the source switch quiet, so their port times carry the switch's
-//! hold of the first word (one port cycle, `TileArray`'s `crossing_hold`): the release is 2
+//! hold of the first word (one port cycle, `TileArray`'s `quiet_hold`): the release is 2
 //! cycles after the port, and 3 after the unheld port time the rows were first fitted against.
 //! The crossing-wake probes' awake-source cases (c2o, a3 / a4 / n at T 64) finish one cycle
 //! earlier than the own rows, as 2 gives. Holds farther out on the route reach the port the same

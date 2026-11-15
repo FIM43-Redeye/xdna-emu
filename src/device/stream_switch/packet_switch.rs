@@ -184,6 +184,10 @@ pub struct ActivePacket {
 }
 
 /// A local route within a stream switch (slave to master).
+///
+/// Its latency is not a property of the route: a word spends one cycle in each stage of the
+/// slave's and the master's register slices (`StreamPort`), 4 cycles external to external, 3 local
+/// to local.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalRoute {
     /// Source slave port index
@@ -192,61 +196,13 @@ pub struct LocalRoute {
     pub master_idx: u8,
     /// Is route enabled
     pub enabled: bool,
-    /// Pipeline latency for this route (cycles from slave input to master output).
-    /// Determined by source/destination port types per AM020:
-    /// - local->local: STREAM_LOCAL_TO_LOCAL_LATENCY (3)
-    /// - local->external: STREAM_LOCAL_TO_EXTERNAL_LATENCY (4)
-    /// - external->local: STREAM_LOCAL_TO_LOCAL_LATENCY (3)
-    /// - external->external: STREAM_EXTERNAL_TO_EXTERNAL_LATENCY (4)
-    pub latency: u8,
 }
 
 impl LocalRoute {
-    /// Create a new local route with default latency.
+    /// Create a new, enabled local route.
     pub fn new(slave_idx: u8, master_idx: u8) -> Self {
-        Self {
-            slave_idx,
-            master_idx,
-            enabled: true,
-            latency: arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY,
-        }
+        Self { slave_idx, master_idx, enabled: true }
     }
-
-    /// Create a route with latency determined by port types.
-    pub fn with_port_latency(
-        slave_idx: u8,
-        master_idx: u8,
-        slave_type: &super::PortType,
-        master_type: &super::PortType,
-    ) -> Self {
-        let latency = match (slave_type.is_external(), master_type.is_external()) {
-            (false, false) => arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY,
-            (false, true) => arch_timing::STREAM_LOCAL_TO_EXTERNAL_LATENCY,
-            (true, false) => arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY, // ext->local same as local->local
-            (true, true) => arch_timing::STREAM_EXTERNAL_TO_EXTERNAL_LATENCY,
-        };
-        Self { slave_idx, master_idx, enabled: true, latency }
-    }
-}
-
-/// A word traversing the intra-tile switch pipeline.
-#[derive(Debug, Clone)]
-pub(crate) struct InSwitchWord {
-    pub(crate) master_idx: u8,
-    pub(crate) data: u32,
-    pub(crate) tlast: bool,
-    pub(crate) cycles_remaining: u8,
-    /// The slave port the word left.
-    pub(crate) slave_idx: u8,
-    /// Cycles of the traversal spent in the master port (route latency minus the slave's).
-    pub(crate) master_latency: u8,
-    /// The word occupies a master slot (else a slave slot, see `StreamPort::reserved`).
-    pub(crate) in_master: bool,
-    /// The copy that holds the slave slot. A multicast word is one slave word fanned out to
-    /// several masters: only one copy is charged to the slave.
-    pub(crate) holds_slave: bool,
-    /// Copies of one multicast word share a group and move to their masters together.
-    pub(crate) group: u32,
 }
 
 /// Packet switch state for a tile.

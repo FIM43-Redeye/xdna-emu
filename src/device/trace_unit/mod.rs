@@ -862,6 +862,12 @@ impl TraceUnit {
         self.pending_words.pop_front()
     }
 
+    /// Queue words for emission as if a packet had been built (test set-up).
+    #[cfg(test)]
+    pub(crate) fn queue_words(&mut self, words: &[(u32, bool)]) {
+        self.pending_words.extend(words.iter().copied());
+    }
+
     /// Check if there are pending words to emit.
     pub fn has_pending_words(&self) -> bool {
         !self.pending_words.is_empty()

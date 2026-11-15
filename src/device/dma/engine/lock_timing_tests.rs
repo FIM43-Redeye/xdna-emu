@@ -33,7 +33,7 @@ struct Rig {
     stall_from: Option<u64>,
     trace: Trace,
     /// Words of the channel's stream (counted from its first) that the port cannot send in the
-    /// cycle it first offers them: a quiet switch's hold (`TileArray`'s `crossing_hold`); word 0
+    /// cycle it first offers them: a quiet switch's hold (`TileArray`'s `quiet_hold`); word 0
     /// is the source switch's own.
     port_holds: Vec<usize>,
     words_sent: usize,

@@ -1644,7 +1644,7 @@ impl InterpreterEngine {
                         .find(|&c| self.device.array.arch().is_valid_tile(c, 1))
                 })
                 .unwrap_or(self.tile_col_start as u8);
-            // Non-empty port FIFOs as "i:depth" for a tile's switch side.
+            // Non-empty ports as "i:words" for a tile's switch side.
             let ports = |row: u8, master: bool| -> String {
                 if !self.device.array.arch().is_valid_tile(col, row) {
                     return "-".to_string();
@@ -1657,13 +1657,12 @@ impl InterpreterEngine {
                 };
                 v.iter()
                     .enumerate()
-                    .filter(|(_, p)| !p.fifo.is_empty())
-                    .map(|(i, p)| format!("{i}:{}", p.fifo.len()))
+                    .filter(|(_, p)| p.has_data())
+                    .map(|(i, p)| format!("{i}:{}", p.occupancy()))
                     .collect::<Vec<_>>()
                     .join(",")
             };
             let mt_out = self.device.array.dma_engine(col, 1).map_or(0, |e| e.stream_out_len());
-            let (infl, infl_transit) = self.device.array.inflight_to_tile(col, 2);
             let c2_in = self.device.array.dma_engine(col, 2).map_or(0, |e| e.stream_in_len());
             let c2_in0 = self
                 .device
@@ -1706,7 +1705,6 @@ impl InterpreterEngine {
                 .dma_engine(col, 1)
                 .map_or(0, |e| (0u8..12).map(|ch| e.staged_words(ch)).sum());
             let active = mt_out > 0
-                || infl > 0
                 || c2_in > 0
                 || !mt_s.is_empty()
                 || !mt_m.is_empty()
@@ -1717,7 +1715,7 @@ impl InterpreterEngine {
             if active {
                 eprintln!(
                     "[STAGE] cyc={cyc} col={col} | mt_stg={mt_stg} mt_out={mt_out} mt_in={mt_in} mtS[{mt_s}] mtM[{mt_m}] s4b={s4b} s4st={s4s} \
-                     -> xtile(inflight={infl},transit={infl_transit}) -> c2S[{c2_s}] c2M[{c2_m}] \
+                     -> c2S[{c2_s}] c2M[{c2_m}] \
                      c2_in={c2_in}(ch0={c2_in0}) c2phase={c2_phase} c2lk={c2_locks:?} \
                      | shimS[{sh_s}] shimM[{sh_m}] shim_in={sh_in}"
                 );

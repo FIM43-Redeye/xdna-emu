@@ -24,7 +24,7 @@
 //! `step_dma(col, row, host_memory)`.
 
 mod backpressure;
-mod crossing_hold;
+mod quiet_hold;
 mod ctrl;
 mod dma_ops;
 mod routing;
@@ -135,41 +135,13 @@ pub struct TileArray {
     /// Each tile has exactly one DMA engine.
     pub(crate) dma_engines: Vec<DmaEngine>,
 
-    /// Per tile: its adaptively gated switch skipped this cycle's first routing pass with no
-    /// word in a slave port. A word that then crosses in wakes it for the next cycle's second
-    /// pass, not its first (`late_wake`).
-    pub(super) ss_gated_idle_first_pass: Vec<bool>,
-
-    /// Per tile: a word reached the gated switch after the first routing pass; the switch
-    /// stays asleep through the next cycle's first pass (see `step_tile_switches_impl`).
-    pub(super) ss_late_wake: Vec<bool>,
-
-    /// Per tile: this cycle its quiet switch held a stream's first word without a word crossing
-    /// one of its ports (the MM2S port's refused offer, a parked word's restart); the hold is the
-    /// switch's wake, activity for its idle detector (`crossing_hold`).
+    /// Per tile: this cycle its quiet switch held a word at one of its ports (`quiet_hold`); the
+    /// hold is the switch's wake, activity for its idle detector.
     pub(super) ss_woken_by_hold: Vec<bool>,
 
-    /// Holds travelling back toward their streams' sources (`crossing_hold`).
-    pub(super) hold_pulses: Vec<crossing_hold::HoldPulse>,
-
-    /// Holds that reached their source MM2S port, waiting for their slot (`crossing_hold`).
-    pub(super) port_holds: Vec<crossing_hold::PortHold>,
-
-    /// Per (tile, DMA slave): the MM2S port's current stream (`crossing_hold`).
-    pub(super) port_streams: std::collections::HashMap<(usize, usize), crossing_hold::PortStream>,
-
-    /// Holds of parked words on their way down to the S2MMs draining their paths (`crossing_hold`).
-    pub(super) drain_holds: Vec<crossing_hold::DrainHold>,
-
-    /// Per (tile, master feeding an S2MM): the words it passes to the S2MM (`crossing_hold`).
-    pub(super) drain_streams: std::collections::HashMap<(usize, usize), crossing_hold::DrainStream>,
-
-    /// Steps of `step_data_movement` so far: the clock holds and their pulses are timed on.
-    pub(super) hold_clock: u64,
-
-    /// Per tile, per slave: the (tile, master) whose word last crossed into it, the hop a hold
-    /// passes back over (`crossing_hold`). Filled as words cross.
-    pub(super) crossing_feeders: Vec<Vec<Option<(usize, usize)>>>,
+    /// The inter-tile wires: every (master, neighbour's slave) pair the topology joins, with the
+    /// isolation bit of the destination that cuts it. Static for the array; built on first use.
+    pub(super) wires: Option<Vec<Wire>>,
 
     /// Fatal errors accumulated during data movement.
     ///
@@ -202,18 +174,6 @@ pub struct TileArray {
     /// TileCtrl master ports. Moved here from Tile to keep tiles stateless
     /// for control packet protocol handling.
     pub(super) ctrl_reassemblers: Vec<crate::device::control_packets::StreamReassembler>,
-
-    /// In-flight words traversing inter-tile links.
-    ///
-    /// On real AIE2 hardware, data takes ROUTE_LATENCY_PER_HOP cycles to
-    /// traverse each inter-tile link (physical wire + switch pipeline). This
-    /// buffer models that latency: words enter with a countdown timer and
-    /// are delivered to the destination slave port when the countdown reaches 0.
-    ///
-    /// Without this, data would teleport instantly between tiles, making stream
-    /// delivery ~12x faster than hardware (observed: EMU=645cy vs HW=8185cy
-    /// starvation on tile_dmas_writebd).
-    pub(super) inter_tile_pipeline: Vec<InFlightWord>,
 
     /// Clock-control state for the array.  Owns all column / module /
     /// adaptive gate state.  Boots with every tile gated.
@@ -248,20 +208,17 @@ pub struct TileArray {
     pub(crate) backpressure_reach: Option<BackpressureReach>,
 }
 
-/// A word in flight between adjacent tiles.
-///
-/// Models the propagation delay through inter-tile stream switch links.
-/// The word was popped from the source master port and will be pushed to
-/// the destination slave port after `cycles_remaining` reaches 0.
-#[derive(Debug, Clone)]
-pub(super) struct InFlightWord {
-    pub(super) dst_tile_idx: usize,
-    pub(super) dst_slave_idx: usize,
-    pub(super) data: u32,
-    pub(super) tlast: bool,
-    /// Cycles until delivery. Decremented each coordinator cycle.
-    /// Word is delivered when this reaches 0.
-    pub(super) cycles_remaining: u8,
+/// An inter-tile wire: master `master` of tile `src` drives slave `slave` of tile `dst`, unless
+/// `dst`'s isolation bit `isolation` is set. It is the boundary between the master's last stage and
+/// the slave's first, with no storage or latency of its own (silicon: one more tile adds exactly one
+/// crossing's 8 words, R4-D3, and 4 cycles, gen_stream_rtt_probe).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Wire {
+    pub(super) src: usize,
+    pub(super) master: usize,
+    pub(super) dst: usize,
+    pub(super) slave: usize,
+    pub(super) isolation: u8,
 }
 
 impl TileArray {
@@ -321,23 +278,14 @@ impl TileArray {
             .map(|tile| crate::device::control_packets::StreamReassembler::new(tile.col, tile.row))
             .collect();
 
-        let crossing_feeders = tiles.iter().map(|t| vec![None; t.stream_switch.slaves.len()]).collect();
         Self {
             arch,
             cols,
             tile_col_start,
             rows,
             tiles,
-            ss_gated_idle_first_pass: vec![false; tile_present.len()],
-            ss_late_wake: vec![false; tile_present.len()],
             ss_woken_by_hold: vec![false; tile_present.len()],
-            hold_pulses: Vec::new(),
-            port_holds: Vec::new(),
-            port_streams: std::collections::HashMap::new(),
-            drain_holds: Vec::new(),
-            drain_streams: std::collections::HashMap::new(),
-            hold_clock: 0,
-            crossing_feeders,
+            wires: None,
             tile_present,
             dma_engines,
             fatal_errors: Vec::new(),
@@ -345,7 +293,6 @@ impl TileArray {
             pending_ctrl_actions: Vec::new(),
             current_cycle: 0,
             ctrl_reassemblers,
-            inter_tile_pipeline: Vec::new(),
             clock: ClockController::new(cols, rows),
             hop_recorder: None,
             mm2s_terminal_s2mm: None,
@@ -630,18 +577,7 @@ impl TileArray {
     }
 
     pub fn reset(&mut self) {
-        self.ss_gated_idle_first_pass.fill(false);
-        self.ss_late_wake.fill(false);
         self.ss_woken_by_hold.fill(false);
-        self.hold_pulses.clear();
-        self.port_holds.clear();
-        self.port_streams.clear();
-        self.drain_holds.clear();
-        self.drain_streams.clear();
-        self.hold_clock = 0;
-        for f in &mut self.crossing_feeders {
-            f.fill(None);
-        }
         for (tile, &present) in self.tiles.iter_mut().zip(&self.tile_present) {
             if !present {
                 continue;
@@ -662,7 +598,6 @@ impl TileArray {
         // routes, so the flow topology must be re-resolved on next routing.
         self.mm2s_terminal_s2mm = None;
         self.backpressure_reach = None;
-        self.inter_tile_pipeline.clear();
         self.fatal_errors.clear();
         self.phoenix_tct_packets_in_flight.fill(0);
         self.pending_ctrl_actions.clear();
@@ -684,12 +619,6 @@ impl TileArray {
         if !(0..self.rows).any(|row| self.arch.is_valid_tile(col, row)) {
             return;
         }
-        // The link pipeline is ingress state owned by its destination tile.
-        // A reset must not deliver pre-reset words into the fresh stream switch.
-        let column_base = self.tile_index(col, 0);
-        let reset_tiles = column_base + 1..column_base + self.rows as usize;
-        self.inter_tile_pipeline
-            .retain(|word| !reset_tiles.contains(&word.dst_tile_idx));
         // Non-shim tiles are rows 1..rows; row 0 (shim) is exempt. Reset
         // each tile (memory-preserving) and its DMA engine.
         for row in 1..self.rows {
@@ -714,7 +643,6 @@ impl TileArray {
             return;
         }
         let idx = self.tile_index(col, 0);
-        self.inter_tile_pipeline.retain(|word| word.dst_tile_idx != idx);
         let params = Self::tile_params(&*self.arch, self.tiles[idx].tile_kind);
         self.tiles[idx].reset_for_new_context(&params);
         self.dma_engines[idx].reset();

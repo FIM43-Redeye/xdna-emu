@@ -30,8 +30,8 @@
 //!
 //! - Circuit-switched routing (slave -> master via slave index)
 //! - Packet-switched routing (header match, arbiter locking, msel selection)
-//! - Per-port FIFO buffering with backpressure
-//! - Intra-tile pipeline latency (3-4 cycles per AM020)
+//! - Per-port register slices with registered ready (`Stage`): storage, latency and
+//!   back-pressure of a crossing all come from them (8 words / 4 cycles an external crossing)
 //! - Drop-header mode for packet masters
 //! - Port activity tracking for trace events (PORT_RUNNING, PORT_STALLED, PORT_TLAST)
 //!
@@ -55,8 +55,6 @@ pub use route_graph::*;
 #[cfg(test)]
 mod tests;
 
-use xdna_archspec::aie2::timing as arch_timing;
-
 /// Stream switch for a single tile.
 #[derive(Debug, Clone)]
 pub struct StreamSwitch {
@@ -70,10 +68,6 @@ pub struct StreamSwitch {
     pub slaves: Vec<StreamPort>,
     /// Local routes (slave -> master within this tile, circuit mode)
     pub local_routes: Vec<LocalRoute>,
-    /// Latency in cycles for local-to-local routing
-    pub local_latency: u8,
-    /// Latency in cycles for external routing
-    pub external_latency: u8,
 
     // === Packet routing state ===
     /// Per-slave packet slot config (4 slots per port), indexed by slave port.
@@ -95,31 +89,13 @@ pub struct StreamSwitch {
     /// queue. Values are slave indices; the arbiter grants to the first
     /// eligible slave starting from this index (wrapping).
     arbiter_priority: [usize; 8],
-    /// Per master: the slave whose packet the packet rules last routed to it. A hold travelling back
-    /// toward a stream's source (`TileArray`'s `crossing_hold`) follows it over a packet-routed hop.
-    pub(crate) packet_feeders: Vec<Option<u8>>,
-    /// The switch's packet stage holds every packet one cycle (`TileArray`'s `crossing_hold`): per slave, the
-    /// routing pass (`packet_pass`) in which its waiting header first won its arbiter; the header moves on two
-    /// passes (one cycle) later. Counted in passes because a word that crosses in between a cycle's two passes
-    /// is taken by the second and so leaves the switch with the next cycle's crossing: a hold counted in cycles
-    /// would cost it nothing.
-    packet_stage_held: Vec<Option<u64>>,
-    /// Cycles this switch has been stepped (first passes).
-    packet_cycle: u64,
-    /// The current routing pass: 2 * `packet_cycle`, plus 1 in the cycle's second pass.
-    packet_pass: u64,
-    /// Per slave: the switch cycle in which the packet rules last took a word from it. A slave port passes one
-    /// word a cycle, across both of the cycle's routing passes.
-    packet_popped_at: Vec<Option<u64>>,
+    /// Per slave: its waiting header won its arbiter in an earlier cycle and crosses now. The packet
+    /// rules take a header one cycle after it won (every packet, whatever the switch's quiet state):
+    /// the packet stage's hold, at the crossbar. Its back-pressure reaches the source port at the
+    /// packet's slot 4 + 8k for the switch k hops out (silicon, packet-gap and memtile packet
+    /// streams). How a waiting header and a held one combine is milestone-2 work (packet timing).
+    packet_stage_held: Vec<bool>,
 
-    /// Words traversing the intra-tile switch pipeline.
-    ///
-    /// Models the AM020 switch pipeline latency: data takes 3-4 cycles to
-    /// traverse from slave input to master output within a single tile's
-    /// stream switch. Without this, data moves slave->master in 1 cycle.
-    pub(crate) switch_pipeline: Vec<InSwitchWord>,
-    /// Next multicast group id for `switch_pipeline` entries.
-    next_pipeline_group: u32,
     /// The register between each switch FIFO and its paired slave port (k-th FIFO master to
     /// k-th FIFO slave): it holds a word when the slave port is full, so a FIFO route stores
     /// the FIFO's 16, this 1 and the FIFO slave port's 4 -- the 21 words silicon adds for a
@@ -166,20 +142,12 @@ impl StreamSwitch {
             masters,
             slaves,
             local_routes: Vec::new(),
-            local_latency: arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY,
-            external_latency: arch_timing::STREAM_LOCAL_TO_EXTERNAL_LATENCY,
             slave_slots: vec![[PacketSlot::default(); 4]; num_slaves],
             master_packet_config: vec![MasterPacketConfig::default(); num_masters],
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
-            packet_feeders: vec![None; num_masters],
-            packet_stage_held: vec![None; num_slaves],
-            packet_popped_at: vec![None; num_slaves],
-            packet_cycle: 0,
-            packet_pass: 0,
-            switch_pipeline: Vec::new(),
-            next_pipeline_group: 0,
+            packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
         }
@@ -207,20 +175,12 @@ impl StreamSwitch {
             masters,
             slaves,
             local_routes: Vec::new(),
-            local_latency: arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY,
-            external_latency: arch_timing::STREAM_LOCAL_TO_EXTERNAL_LATENCY,
             slave_slots: vec![[PacketSlot::default(); 4]; num_slaves],
             master_packet_config: vec![MasterPacketConfig::default(); num_masters],
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
-            packet_feeders: vec![None; num_masters],
-            packet_stage_held: vec![None; num_slaves],
-            packet_popped_at: vec![None; num_slaves],
-            packet_cycle: 0,
-            packet_pass: 0,
-            switch_pipeline: Vec::new(),
-            next_pipeline_group: 0,
+            packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
         }
@@ -246,20 +206,12 @@ impl StreamSwitch {
             masters,
             slaves,
             local_routes: Vec::new(),
-            local_latency: arch_timing::STREAM_LOCAL_TO_LOCAL_LATENCY,
-            external_latency: arch_timing::STREAM_EXTERNAL_TO_EXTERNAL_LATENCY,
             slave_slots: vec![[PacketSlot::default(); 4]; num_slaves],
             master_packet_config: vec![MasterPacketConfig::default(); num_masters],
             active_packets: vec![None; num_slaves],
             arbiter_locks: [None; 8],
             arbiter_priority: [0; 8],
-            packet_feeders: vec![None; num_masters],
-            packet_stage_held: vec![None; num_slaves],
-            packet_popped_at: vec![None; num_slaves],
-            packet_cycle: 0,
-            packet_pass: 0,
-            switch_pipeline: Vec::new(),
-            next_pipeline_group: 0,
+            packet_stage_held: vec![false; num_slaves],
             fifo_out_regs: Vec::new(),
             fatal_errors: Vec::new(),
         }
@@ -346,82 +298,58 @@ impl StreamSwitch {
             .find(|p| matches!(p.port_type, PortType::Dma(ch) if ch == channel))
     }
 
-    /// Check if any port or pipeline has pending data.
+    /// Check if any port, the FIFO output registers or a packet's multicast skid holds a word.
     pub fn has_pending_data(&self) -> bool {
-        !self.switch_pipeline.is_empty()
-            || self.fifo_out_regs.iter().any(Option::is_some)
+        self.has_pipeline_data()
             || self.masters.iter().any(|p| p.has_data())
             || self.slaves.iter().any(|p| p.has_data())
     }
 
-    /// Check if the switch pipeline has in-flight words.
+    /// Words held outside the ports: the switch FIFOs' output registers and the packet rules'
+    /// multicast skids.
     pub fn has_pipeline_data(&self) -> bool {
-        !self.switch_pipeline.is_empty() || self.fifo_out_regs.iter().any(Option::is_some)
+        self.fifo_out_regs.iter().any(Option::is_some)
+            || self
+                .active_packets
+                .iter()
+                .flatten()
+                .any(|a| a.targets.iter().any(|t| !t.pending.is_empty()))
     }
 
-    /// Begin a new routing cycle for port activity tracking.
-    ///
-    /// Seeds `cycle_active` from pre-existing FIFO state (ports with data
-    /// from backpressure in previous cycles are already "running") and
-    /// clears it for empty ports. Called at the start of each
-    /// `step_data_movement()` so that `push()` during routing also marks
-    /// ports active. After routing completes, the coordinator reads
-    /// `cycle_active` to generate PORT_RUNNING trace events.
+    /// Begin a new routing cycle: every port latches its stages' registered ready and clears its
+    /// per-cycle trace flags (`StreamPort::begin_cycle`). Called once per cycle, before any word
+    /// moves; every crossing in the cycle is decided against this state.
     pub fn begin_routing_cycle(&mut self) {
-        for port in &mut self.masters {
-            port.cycle_active = port.has_data();
-            port.cycle_beat = false;
-            port.cycle_stalled = false;
-            port.cycle_tlast = false;
-        }
-        for port in &mut self.slaves {
-            port.cycle_active = port.has_data();
-            port.cycle_beat = false;
-            port.cycle_stalled = false;
-            port.cycle_tlast = false;
-            port.held_in_switch = false;
+        for port in self.masters.iter_mut().chain(self.slaves.iter_mut()) {
+            port.begin_cycle();
         }
     }
 
     /// Mark ports stalled after all routing for this cycle has completed.
     ///
-    /// A port is stalled when it holds buffered data but no beat crossed it
-    /// this cycle -- it has something to move but was backpressured (downstream
-    /// FIFO full / arbiter contention). This is the HW PORT_STALLED condition.
-    /// Evaluated once at the end of the routing cycle so it reflects the final
-    /// `cycle_beat` state (the local route runs in two passes, around inter-tile
-    /// propagation, and a beat in either pass must win over a stall): a port
-    /// that beat this cycle is running, not stalled -- the two are exclusive,
-    /// matching HW where PORT_RUNNING and PORT_STALLED tile a transfer
-    /// complementarily (confirmed on NPU1 add_one_using_dma: the memtile MM2S
+    /// A port is stalled when a word that could have left it this cycle is still in its last
+    /// stage: a master whose downstream did not take it, a slave whose master was not ready (or
+    /// whose header waits for its arbiter). PORT_RUNNING and PORT_STALLED are exclusive, as on
+    /// HW where they tile a transfer complementarily (NPU1 add_one_using_dma: the memtile MM2S
     /// send port's RUNNING and STALLED fill each other's gaps exactly).
     ///
     /// Packet routes already set `cycle_stalled` mid-route (step_packet_routes);
-    /// this is additive (`||`) so those are preserved. Circuit routes never set
-    /// it, so before this pass PORT_STALLED never fired on circuit-routed DMA
-    /// ports even though HW asserts it.
+    /// this is additive (`||`) so those are preserved.
     pub fn mark_stalled_ports(&mut self) {
-        for port in &mut self.masters {
-            port.cycle_stalled = port.cycle_stalled || (port.has_data() && !port.cycle_beat);
-        }
-        for port in &mut self.slaves {
-            let holding = port.has_data() || port.held_in_switch;
-            port.cycle_stalled = port.cycle_stalled || (holding && !port.cycle_beat);
+        for port in self.masters.iter_mut().chain(self.slaves.iter_mut()) {
+            port.cycle_stalled = port.cycle_stalled || (port.holds_settled_word() && !port.cycle_beat);
         }
     }
 
-    /// Get total data in all FIFOs.
+    /// Get total data in all ports.
     pub fn total_fifo_level(&self) -> usize {
         self.masters.iter().map(|p| p.fifo_level()).sum::<usize>()
             + self.slaves.iter().map(|p| p.fifo_level()).sum::<usize>()
     }
 
-    /// Clear all FIFOs and the words crossing the switch (which hold their slots).
+    /// Clear all ports and the words between them.
     pub fn clear_all(&mut self) {
-        self.switch_pipeline.clear();
-        self.packet_feeders.fill(None);
-        self.packet_stage_held.fill(None);
-        self.packet_popped_at.fill(None);
+        self.packet_stage_held.fill(false);
         self.fifo_out_regs.clear();
         for port in &mut self.masters {
             port.clear();
@@ -443,12 +371,7 @@ impl StreamSwitch {
         if let Some(slave) = self.slaves.get_mut(slave_idx) {
             slave.enabled = true;
         }
-
-        // Add the local route with latency based on port types (avoid duplicates)
-        let slave_type = self.slaves.get(slave_idx).map(|p| p.port_type).unwrap_or(PortType::Core);
-        let master_type = self.masters.get(master_idx).map(|p| p.port_type).unwrap_or(PortType::Core);
-        let route =
-            LocalRoute::with_port_latency(slave_idx as u8, master_idx as u8, &slave_type, &master_type);
+        let route = LocalRoute::new(slave_idx as u8, master_idx as u8);
         if !self
             .local_routes
             .iter()
@@ -469,36 +392,27 @@ impl StreamSwitch {
         self.local_routes.clear();
     }
 
-    /// Step the stream switch: forward data along circuit and packet routes.
+    /// Move the switch's words one cycle on: every port's own stages, the switch FIFOs, and the
+    /// crossbar (packet routes, then circuit routes). Each stage boundary passes at most one word,
+    /// into a stage that was ready at the start of the cycle (`begin_routing_cycle`), so the order
+    /// of these steps, and of the switches in an array, does not matter. The port boundaries a
+    /// word crosses to or from another tile or a DMA, core or control unit are `TileArray`'s.
     ///
-    /// Circuit routes: for each configured route, if the source slave port
-    /// has data and the destination master port has space, move one word.
-    /// Packet routes: process packet headers and forward based on slot config.
-    ///
-    /// Returns the number of words forwarded.
+    /// Returns the number of words moved.
     pub fn step(&mut self) -> usize {
-        self.step_impl(true)
-    }
-
-    /// Second-pass switch step for one routing cycle: accept crossing-delivered
-    /// words from slave ports WITHOUT advancing the per-stage latency pipeline.
-    ///
-    /// `route_streams` steps every tile's switch twice per cycle -- once before
-    /// inter-tile delivery and once after, so a word the crossing drops into a
-    /// destination slave is picked up on the same cycle. But `advance_switch_pipeline`
-    /// decrements each in-flight word's `cycles_remaining`, so running the full
-    /// `step()` twice decremented the AM020 register-slice latency TWICE per
-    /// cycle -- halving it. Words then crossed the fabric at ~2x silicon rate, so
-    /// a lock-stalled consumer never backpressured the producer (#140 send-cadence:
-    /// the `[16,16,16,16]`-streams-free bug). The pipeline must advance exactly
-    /// once per cycle; the second pass only accepts.
-    pub fn step_accept_only(&mut self) -> usize {
-        self.step_impl(false)
+        let mut moved = 0;
+        for port in self.masters.iter_mut().chain(self.slaves.iter_mut()) {
+            moved += port.advance();
+        }
+        moved += self.advance_switch_fifos();
+        moved += self.step_packet_routes();
+        moved += self.step_circuit_routes();
+        moved
     }
 
     /// Carry words through the switch's FIFO: master port FIFO:n to slave port FIFO:n (the
     /// k-th FIFO master pairs with the k-th FIFO slave), one word per cycle, through the
-    /// output register `fifo_out_regs[k]`. The FIFO itself is the master port's 16-deep buffer
+    /// output register `fifo_out_regs[k]`. The FIFO itself is the master port's 16-deep store
     /// (`STREAM_SWITCH_FIFO_DEPTH`).
     fn advance_switch_fifos(&mut self) -> usize {
         let masters = self.masters.iter().enumerate().filter(|(_, p)| p.port_type == PortType::Fifo);
@@ -509,225 +423,78 @@ impl StreamSwitch {
         }
         let mut moved = 0;
         for (k, (m, s)) in pairs.into_iter().enumerate() {
-            let mut sent = false;
             if let Some((data, tlast)) = self.fifo_out_regs[k] {
-                if self.slaves[s].can_accept() {
-                    self.slaves[s].push_with_tlast(data, tlast);
+                if self.slaves[s].push_with_tlast(data, tlast) {
                     self.fifo_out_regs[k] = None;
-                    sent = true;
                     moved += 1;
                 }
             }
             if self.fifo_out_regs[k].is_none() {
                 if let Some((data, tlast)) = self.masters[m].pop_with_tlast() {
-                    if !sent && self.slaves[s].can_accept() {
-                        self.slaves[s].push_with_tlast(data, tlast);
-                        moved += 1;
-                    } else {
+                    if !self.slaves[s].push_with_tlast(data, tlast) {
                         self.fifo_out_regs[k] = Some((data, tlast));
                     }
+                    moved += 1;
                 }
             }
         }
         moved
     }
 
-    fn step_impl(&mut self, advance: bool) -> usize {
-        let mut words_forwarded = 0;
-
-        // The switch FIFO hands a word on one cycle after the route delivered it.
-        if advance {
-            self.packet_cycle += 1;
-            words_forwarded += self.advance_switch_fifos();
-        }
-        self.packet_pass = 2 * self.packet_cycle + u64::from(!advance);
-
-        // Phase 1: Advance pipeline -- deliver words that have completed
-        // traversal. ONCE per cycle (first pass only); the second pass within a
-        // routing cycle must not re-advance (it would halve the per-stage latency).
-        if advance {
-            words_forwarded += self.advance_switch_pipeline();
-        }
-
-        // Step packet-switched routes (they consume from slave FIFOs
-        // that circuit routes should not also consume from)
-        words_forwarded += self.step_packet_routes();
-
-        // Phase 2: Accept new words from slaves into the pipeline.
-        //
-        // Circuit-mode multicast: a single slave port can connect to multiple
-        // master ports (hardware duplicates the word in the switch fabric).
-        // We group routes by slave_idx so we pop once and push a pipeline
-        // entry for every destination master.
-        //
-        // Buffering: a crossing holds its slave FIFO plus its master FIFO and
-        // nothing more (AM020 ch.2:84-92; silicon adds 8 words per external
-        // hop). A popped word keeps its slave slot (`StreamPort::reserved`)
-        // for the slave's latency, then needs a master slot to go on
-        // (`advance_switch_pipeline`); when the master is full the word waits
-        // there, the slave's slots stay taken, and the slave refuses its
-        // producer -- the backpressure a DMA MM2S sees as
-        // Stalled_Stream_Backpressure. The pop itself needs no budget check:
-        // the word's slot moves with it.
-        let mut slave_consumed: u64 = 0; // bitset, up to 64 slave ports
-
+    /// The circuit crossbar: a slave's last stage hands its word to the first stage of every
+    /// master its enabled routes name (multicast: a copy each), when all of them are ready.
+    fn step_circuit_routes(&mut self) -> usize {
+        let mut moved = 0;
+        let mut seen: u64 = 0; // bitset, up to 64 slave ports
         for i in 0..self.local_routes.len() {
-            let route = &self.local_routes[i];
-            if !route.enabled {
-                continue;
-            }
-
+            let route = self.local_routes[i];
             let slave_idx = route.slave_idx as usize;
-            let master_idx = route.master_idx as usize;
-
-            if slave_idx >= self.slaves.len() || master_idx >= self.masters.len() {
+            if !route.enabled || slave_idx >= self.slaves.len() || slave_idx >= 64 {
                 continue;
             }
-
-            // Already consumed by a prior route in this cycle (multicast peer)
-            if slave_idx < 64 && (slave_consumed & (1u64 << slave_idx)) != 0 {
+            if seen & (1u64 << slave_idx) != 0 {
                 continue;
             }
-
-            if !self.slaves[slave_idx].has_data() {
+            seen |= 1u64 << slave_idx;
+            if self.slaves[slave_idx].peek_with_tlast().is_none() {
                 continue;
             }
-
-            let Some((data, tlast)) = self.slaves[slave_idx].pop_with_tlast() else {
-                continue;
-            };
-            if slave_idx < 64 {
-                slave_consumed |= 1u64 << slave_idx;
-            }
-            self.slaves[slave_idx].reserved += 1;
-            let group = self.next_pipeline_group;
-            self.next_pipeline_group = self.next_pipeline_group.wrapping_add(1);
-
-            // Every enabled route from this slave gets a copy (multicast fanout).
-            let mut first = true;
-            for j in 0..self.local_routes.len() {
-                let peer = &self.local_routes[j];
-                if peer.slave_idx as usize != slave_idx || !peer.enabled {
-                    continue;
-                }
-                let peer_master = peer.master_idx as usize;
-                if peer_master >= self.masters.len() {
-                    continue;
-                }
-                let master_latency = peer.latency.saturating_sub(arch_timing::STREAM_SLAVE_PORT_LATENCY);
-                self.switch_pipeline.push(InSwitchWord {
-                    master_idx: peer.master_idx,
-                    data,
-                    tlast,
-                    cycles_remaining: peer.latency,
-                    slave_idx: slave_idx as u8,
-                    master_latency,
-                    in_master: false,
-                    holds_slave: first,
-                    group,
-                });
-                log::debug!(
-                    "TileSwitch({},{}): slave[{}] -> pipeline({}) -> master[{}] data=0x{:08X}{}{}",
-                    self.col,
-                    self.row,
-                    slave_idx,
-                    peer.latency,
-                    peer_master,
-                    data,
-                    if tlast { " TLAST" } else { "" },
-                    if first { "" } else { " (multicast)" }
-                );
-                first = false;
-            }
-        }
-
-        words_forwarded
-    }
-
-    /// Advance the intra-tile switch pipeline by one cycle.
-    ///
-    /// A word spends its first `STREAM_SLAVE_PORT_LATENCY` cycles in its slave
-    /// port's slot and the rest (`master_latency`) in a slot of its master,
-    /// then lands in the master FIFO. Moving from the slave's slot to the
-    /// master's needs a free master slot; without one the word (and every copy
-    /// of a multicast word: all-or-nothing) waits, keeping the slave's slot.
-    /// Returns the number of words delivered to master ports.
-    fn advance_switch_pipeline(&mut self) -> usize {
-        let mut delivered = 0;
-        let mut i = 0;
-
-        while i < self.switch_pipeline.len() {
-            if self.switch_pipeline[i].in_master {
-                let word = &mut self.switch_pipeline[i];
-                word.cycles_remaining = word.cycles_remaining.saturating_sub(1);
-                if word.cycles_remaining == 0 {
-                    let master = &mut self.masters[word.master_idx as usize];
-                    master.reserved -= 1;
-                    let pushed = master.push_with_tlast(word.data, word.tlast);
-                    debug_assert!(pushed, "a reserved master slot refused its word");
-                    self.switch_pipeline.remove(i);
-                    delivered += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-
-            // In the slave's slot: the copies of one word sit next to each other.
-            let group = self.switch_pipeline[i].group;
-            let end = i + self.switch_pipeline[i..].iter().take_while(|w| w.group == group).count();
-            let word = &self.switch_pipeline[i];
-            if word.cycles_remaining > word.master_latency + 1 {
-                for w in &mut self.switch_pipeline[i..end] {
-                    w.cycles_remaining -= 1;
-                }
-                i = end;
-                continue;
-            }
-            let room = self.switch_pipeline[i..end]
+            let targets: Vec<usize> = self
+                .local_routes
                 .iter()
-                .all(|w| self.masters[w.master_idx as usize].can_accept());
-            if !room {
-                let slave = self.switch_pipeline[i].slave_idx as usize;
-                self.slaves[slave].held_in_switch = true;
-                i = end;
+                .filter(|r| r.enabled && r.slave_idx as usize == slave_idx)
+                .map(|r| r.master_idx as usize)
+                .filter(|&m| m < self.masters.len())
+                .collect();
+            if targets.is_empty() || !targets.iter().all(|&m| self.masters[m].can_accept()) {
                 continue;
             }
-            for k in i..end {
-                let w = &mut self.switch_pipeline[k];
-                w.cycles_remaining -= 1;
-                w.in_master = true;
-                self.masters[w.master_idx as usize].reserved += 1;
-                if w.holds_slave {
-                    self.slaves[w.slave_idx as usize].reserved -= 1;
-                    w.holds_slave = false;
-                }
+            let (data, tlast) = self.slaves[slave_idx].pop_with_tlast().expect("peeked");
+            for &m in &targets {
+                self.masters[m].push_with_tlast(data, tlast);
             }
-            // A master latency of 0 delivers on the same cycle.
-            if self.switch_pipeline[i].cycles_remaining == 0 {
-                continue;
-            }
-            i = end;
+            moved += 1;
+            log::debug!(
+                "TileSwitch({},{}): slave[{}] -> masters {:?} data=0x{:08X}{}",
+                self.col,
+                self.row,
+                slave_idx,
+                targets,
+                data,
+                if tlast { " TLAST" } else { "" }
+            );
         }
-
-        delivered
+        moved
     }
 
-    /// Check if any local route has data pending (including in pipeline).
+    /// Check if any local route has data pending.
     pub fn has_pending_local(&self) -> bool {
-        if !self.switch_pipeline.is_empty() || self.fifo_out_regs.iter().any(Option::is_some) {
+        if self.fifo_out_regs.iter().any(Option::is_some) {
             return true;
         }
-        for route in &self.local_routes {
-            if !route.enabled {
-                continue;
-            }
-            let slave_idx = route.slave_idx as usize;
-            if slave_idx < self.slaves.len() && self.slaves[slave_idx].has_data() {
-                return true;
-            }
-        }
-        false
+        self.local_routes.iter().any(|route| {
+            route.enabled && self.slaves.get(route.slave_idx as usize).is_some_and(|p| p.has_data())
+        })
     }
 
     /// Get the number of configured local routes.
@@ -844,25 +611,22 @@ impl StreamSwitch {
 
     /// Step packet-switched routing for all slave ports.
     ///
-    /// Per slave with enabled packet slots:
-    /// 1. Header arrival (idle -> active): peek + decode header, resolve
-    ///    route, check arbiter lock / RR priority, pop header, build
-    ///    `ActivePacket` with one `TargetState` per destination master
-    ///    (header queued in each non-drop-header target's `pending`).
-    /// 2. Mid-packet fill: pop one slave word and push a copy into every
-    ///    target's `pending`, but only if every target's queue is below
-    ///    `MAX_PENDING_PER_TARGET`. This bound replaces the old
-    ///    all-or-nothing "every master can_accept" rule that deadlocked
-    ///    multicast through diverging+reconverging paths.
-    /// 3. Drain: each target independently pushes as many of its `pending`
-    ///    words into its master FIFO as the master can accept this cycle.
-    /// 4. Completion: when the slave has popped TLAST and every target's
-    ///    `pending` is empty, release the arbiter and the active slot.
+    /// The packet crossbar is a stage boundary like the circuit one: a word leaves the slave's last
+    /// stage into the first stage of each target master that is ready, one word a cycle. Per slave
+    /// with enabled packet slots:
+    /// 1. Header arrival (idle -> active): decode the settled header, resolve the route, check the
+    ///    arbiter lock / round-robin priority, hold it one cycle (`packet_stage_held`), then pop it
+    ///    and build the `ActivePacket` with one `TargetState` per destination master.
+    /// 2. Mid-packet: pop the next word when every target takes it (see `crossbar_takes`).
+    /// 3. Completion: when the slave has popped TLAST and every target's skid is empty, release the
+    ///    arbiter and the active slot.
     ///
-    /// Header arrival also runs steps 3-4 in the same cycle so a header
-    /// reaches its master in the same step it was popped (preserving the
-    /// 1-cycle-per-word throughput of the previous implementation when
-    /// the multicast deadlock isn't engaged).
+    /// The per-target `pending` queue is a multicast skid only: a branch that is not ready keeps a
+    /// copy of a word its siblings took (up to `MAX_PENDING_PER_TARGET`), which breaks the
+    /// circular wait of a multicast that diverges and re-converges at a contended arbiter. A
+    /// unicast packet has no skid, so a packet hop stores what a circuit hop does and passes its
+    /// back-pressure straight on. Silicon has not been asked about multicast timing; this is the
+    /// milestone-1 bridge for the packet path (its timing is milestone-2 work).
     ///
     /// Returns the number of words popped from slaves.
     pub fn step_packet_routes(&mut self) -> usize {
@@ -884,17 +648,26 @@ impl StreamSwitch {
             if !has_any_slot {
                 continue;
             }
-            // One word a cycle through the slave: a word that crossed in after the first pass took one waits.
-            let may_pop = self.packet_popped_at[slave_idx] != Some(self.packet_cycle);
+
+            // A skid word goes on first: the branch's word order.
+            if let Some(active) = self.active_packets[slave_idx].as_mut() {
+                for target in &mut active.targets {
+                    let m = target.master_idx as usize;
+                    if m < self.masters.len() && self.masters[m].can_accept() {
+                        if let Some((data, tlast)) = target.pending.pop_front() {
+                            self.masters[m].push_with_tlast(data, tlast);
+                        }
+                    }
+                }
+            }
 
             // ----------------------------------------------------------------
             // Phase A: Header arrival (only when idle).
-            // Pops the header word and creates an `ActivePacket` with per-
-            // target pending queues, queueing the header for non-drop-header
-            // targets. Skipped if a packet is already in progress.
             // ----------------------------------------------------------------
-            if self.active_packets[slave_idx].is_none() && may_pop && self.slaves[slave_idx].has_data() {
-                let header_word = self.slaves[slave_idx].peek().unwrap();
+            if self.active_packets[slave_idx].is_none() {
+                let Some(header_word) = self.slaves[slave_idx].peek() else {
+                    continue;
+                };
                 let (header, _parity_ok) = PacketHeader::decode(header_word);
                 let pkt_id = header.stream_id;
 
@@ -926,13 +699,11 @@ impl StreamSwitch {
                                 if other == slave_idx
                                     || !self.slaves[other].packet_enable
                                     || self.active_packets[other].is_some()
-                                    || !self.slaves[other].has_data()
                                 {
                                     continue;
                                 }
-                                let other_header = match self.slaves[other].peek() {
-                                    Some(w) => w,
-                                    None => continue,
+                                let Some(other_header) = self.slaves[other].peek() else {
+                                    continue;
                                 };
                                 let (other_hdr, _) = PacketHeader::decode(other_header);
                                 if let Some((_, _, other_arb)) =
@@ -961,40 +732,31 @@ impl StreamSwitch {
                             }
                         }
 
-                        // The packet stage holds the header one cycle after it won its arbiter, every
-                        // packet, whatever the switch's quiet state (`crossing_hold`; the source port's
-                        // matching stall at slot 8k + 4 is `TileArray::note_packet_word`).
-                        match self.packet_stage_held[slave_idx] {
-                            Some(at) if at + 2 <= self.packet_pass => {}
-                            Some(_) => continue,
-                            None => {
-                                // It holds the arbiter it won through the held cycle.
-                                self.arbiter_locks[arbiter as usize] = Some(slave_idx);
-                                self.packet_stage_held[slave_idx] = Some(self.packet_pass);
-                                continue;
-                            }
+                        // The packet stage holds the header one cycle after it won its arbiter, which
+                        // it keeps through the held cycle.
+                        if !std::mem::take(&mut self.packet_stage_held[slave_idx]) {
+                            self.arbiter_locks[arbiter as usize] = Some(slave_idx);
+                            self.packet_stage_held[slave_idx] = true;
+                            continue;
                         }
-                        self.packet_stage_held[slave_idx] = None;
 
-                        // Pop the header from the slave and build per-target
-                        // pendings. Header is queued only for masters that
-                        // don't drop_header.
-                        let (data, tlast) = self.slaves[slave_idx].pop_with_tlast().unwrap();
-                        self.packet_popped_at[slave_idx] = Some(self.packet_cycle);
-                        let mut targets = Vec::with_capacity(masters.len());
-                        for &m_idx in &masters {
-                            if let Some(f) = self.packet_feeders.get_mut(m_idx as usize) {
-                                *f = Some(slave_idx as u8);
-                            }
-                            let mut t = TargetState::new(m_idx);
-                            let m = m_idx as usize;
-                            let drop = m < self.master_packet_config.len()
-                                && self.master_packet_config[m].drop_header;
-                            if !drop {
-                                t.pending.push_back((data, tlast));
-                            }
-                            targets.push(t);
+                        let mut targets: Vec<TargetState> =
+                            masters.iter().map(|&m| TargetState::new(m)).collect();
+                        let carries: Vec<bool> = masters
+                            .iter()
+                            .map(|&m| {
+                                !self.master_packet_config.get(m as usize).map_or(false, |c| c.drop_header)
+                            })
+                            .collect();
+                        if !self.crossbar_takes(&targets, &carries) {
+                            // Granted, not yet crossed: the header crosses as soon as its masters are
+                            // ready, without a second held cycle.
+                            self.packet_stage_held[slave_idx] = true;
+                            self.slaves[slave_idx].cycle_stalled = true;
+                            continue;
                         }
+                        let (data, tlast) = self.slaves[slave_idx].pop_with_tlast().expect("peeked");
+                        self.hand_on(&mut targets, &carries, data, tlast);
                         words_forwarded += 1;
 
                         log::info!(
@@ -1007,7 +769,7 @@ impl StreamSwitch {
                         // Lock the arbiter from header arrival through full
                         // drain (released later by completion check). Even a
                         // header-with-TLAST packet may need to drain its
-                        // pendings over several cycles if any master is full.
+                        // skids over several cycles if any master is full.
                         self.arbiter_locks[arbiter as usize] = Some(slave_idx);
                         self.active_packets[slave_idx] =
                             Some(ActivePacket { targets, words_forwarded: 1, arbiter, tlast_seen: tlast });
@@ -1042,118 +804,84 @@ impl StreamSwitch {
                         log::error!("{}", msg);
                         self.fatal_errors.push(msg);
                         self.slaves[slave_idx].pop();
-                        // Nothing further to do this iteration for this slave.
                         continue;
                     }
                 }
             }
             // ----------------------------------------------------------------
-            // Phase B: Mid-packet fill (only when active, no fill in the
-            // same cycle as Phase A above -- Phase A already enqueued the
-            // header).
+            // Phase B: Mid-packet word (only when active).
             // ----------------------------------------------------------------
-            else if self.active_packets[slave_idx].is_some() {
-                let (should_fill, room_blocked) = {
-                    let active = self.active_packets[slave_idx].as_ref().unwrap();
-                    let all_have_room =
-                        active.targets.iter().all(|t| t.pending.len() < MAX_PENDING_PER_TARGET);
-                    let want = !active.tlast_seen && may_pop && self.slaves[slave_idx].has_data();
-                    (want && all_have_room, want && !all_have_room)
-                };
-                if should_fill {
-                    let (data, tlast) = self.slaves[slave_idx].pop_with_tlast().unwrap();
-                    self.packet_popped_at[slave_idx] = Some(self.packet_cycle);
-                    let active = self.active_packets[slave_idx].as_mut().unwrap();
-                    for target in &mut active.targets {
-                        target.pending.push_back((data, tlast));
+            else {
+                let active = self.active_packets[slave_idx].as_ref().unwrap();
+                if !active.tlast_seen && self.slaves[slave_idx].peek().is_some() {
+                    let carries = vec![true; active.targets.len()];
+                    if self.crossbar_takes(&active.targets, &carries) {
+                        let (data, tlast) = self.slaves[slave_idx].pop_with_tlast().unwrap();
+                        let mut active = self.active_packets[slave_idx].take().unwrap();
+                        self.hand_on(&mut active.targets, &carries, data, tlast);
+                        active.words_forwarded += 1;
+                        active.tlast_seen |= tlast;
+                        words_forwarded += 1;
+                        self.active_packets[slave_idx] = Some(active);
                     }
-                    active.words_forwarded += 1;
-                    if tlast {
-                        active.tlast_seen = true;
-                    }
-                    words_forwarded += 1;
-                    log::trace!(
-                        "TileSwitch({},{}): pkt data 0x{:08X} slave[{}] -> targets {:?}{}",
-                        self.col,
-                        self.row,
-                        data,
-                        slave_idx,
-                        active.targets.iter().map(|t| t.master_idx).collect::<Vec<_>>(),
-                        if tlast { " TLAST" } else { "" }
-                    );
-                } else if room_blocked {
-                    self.slaves[slave_idx].cycle_stalled = true;
-                    log::trace!(
-                        "TileSwitch({},{}): slave[{}] mid-packet stall (per-target buffer full)",
-                        self.col,
-                        self.row,
-                        slave_idx
-                    );
                 }
             }
 
             // ----------------------------------------------------------------
-            // Phase C: Per-target drain. Each target independently pushes as
-            // many of its `pending` words into its master FIFO as the master
-            // can accept this cycle. A slow target does not block a fast one.
+            // Completion: release arbiter + active slot once the slave has popped
+            // TLAST and every target has drained its skid into its master.
             // ----------------------------------------------------------------
-            if self.active_packets[slave_idx].is_some() {
-                let target_count = self.active_packets[slave_idx].as_ref().unwrap().targets.len();
-                for t in 0..target_count {
-                    let m_idx =
-                        self.active_packets[slave_idx].as_ref().unwrap().targets[t].master_idx as usize;
-                    if m_idx >= self.masters.len() {
-                        continue;
-                    }
-                    loop {
-                        let front = self.active_packets[slave_idx].as_ref().unwrap().targets[t]
-                            .pending
-                            .front()
-                            .copied();
-                        let Some((data, tlast)) = front else { break };
-                        if !self.masters[m_idx].can_accept() {
-                            break;
-                        }
-                        self.masters[m_idx].push_with_tlast(data, tlast);
-                        self.active_packets[slave_idx].as_mut().unwrap().targets[t].pending.pop_front();
-                    }
-                }
-
-                // ------------------------------------------------------------
-                // Phase D: Completion. Release arbiter + active slot once
-                // the slave has popped TLAST AND every target has fully
-                // drained its pending into its master.
-                // ------------------------------------------------------------
-                let done = {
-                    let active = self.active_packets[slave_idx].as_ref().unwrap();
-                    active.tlast_seen && active.targets.iter().all(|t| t.pending.is_empty())
-                };
-                if done {
-                    let arb = self.active_packets[slave_idx].as_ref().unwrap().arbiter as usize;
-                    self.arbiter_locks[arb] = None;
-                    self.arbiter_priority[arb] = (slave_idx + 1) % num_slaves;
-                    log::debug!(
-                        "TileSwitch({},{}): slave[{}] packet complete, arbiter {} released",
-                        self.col,
-                        self.row,
-                        slave_idx,
-                        arb
-                    );
-                    self.active_packets[slave_idx] = None;
-                }
+            let done = self.active_packets[slave_idx]
+                .as_ref()
+                .is_some_and(|a| a.tlast_seen && a.targets.iter().all(|t| t.pending.is_empty()));
+            if done {
+                let arb = self.active_packets[slave_idx].as_ref().unwrap().arbiter as usize;
+                self.arbiter_locks[arb] = None;
+                self.arbiter_priority[arb] = (slave_idx + 1) % num_slaves;
+                log::debug!(
+                    "TileSwitch({},{}): slave[{}] packet complete, arbiter {} released",
+                    self.col,
+                    self.row,
+                    slave_idx,
+                    arb
+                );
+                self.active_packets[slave_idx] = None;
             }
         }
 
         words_forwarded
     }
 
-    /// The masters the packet rules route a packet of id `pkt_id` entering at `slave_port` to, or `None` when
-    /// the slave does not route through packet rules (circuit or unrouted). `Some(empty)` when it does and no
-    /// rule matches.
-    pub(crate) fn packet_rule_targets(&self, slave_port: usize, pkt_id: u8) -> Option<Vec<u8>> {
-        let packet_routed = self.slaves.get(slave_port)?.packet_enable
-            && self.slave_slots.get(slave_port)?.iter().any(|s| s.enable);
-        packet_routed.then(|| self.resolve_packet_route(slave_port, pkt_id).map_or_else(Vec::new, |r| r.0))
+    /// Whether a word may cross the packet crossbar this cycle toward `targets` (those with
+    /// `carries` set get a copy): every carrying target's master is ready with nothing in its skid,
+    /// or, for a multicast, may skid the copy while a sibling takes the word.
+    fn crossbar_takes(&self, targets: &[TargetState], carries: &[bool]) -> bool {
+        let direct = |t: &TargetState| {
+            t.pending.is_empty() && self.masters.get(t.master_idx as usize).is_some_and(|m| m.can_accept())
+        };
+        let carrying: Vec<&TargetState> =
+            targets.iter().zip(carries).filter(|(_, &c)| c).map(|(t, _)| t).collect();
+        if carrying.len() <= 1 {
+            return carrying.iter().all(|t| direct(t));
+        }
+        carrying.iter().any(|t| direct(t))
+            && carrying.iter().all(|t| direct(t) || t.pending.len() < MAX_PENDING_PER_TARGET)
+    }
+
+    /// Hand a word that crossed the packet crossbar to its targets: into a ready master, or into
+    /// the branch's skid.
+    fn hand_on(&mut self, targets: &mut [TargetState], carries: &[bool], data: u32, tlast: bool) {
+        for (t, &carry) in targets.iter_mut().zip(carries) {
+            if !carry {
+                continue;
+            }
+            let m = t.master_idx as usize;
+            if t.pending.is_empty() && self.masters.get(m).is_some_and(|p| p.can_accept()) {
+                self.masters[m].push_with_tlast(data, tlast);
+            } else {
+                t.pending.push_back((data, tlast));
+            }
+        }
     }
 
     /// Check if any packet route has data pending.

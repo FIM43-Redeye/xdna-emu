@@ -470,17 +470,14 @@ fn park_memtile_word(state: &mut DeviceState, col: u8) {
     let mt = state.array.tile_index(col, 1);
     let ct = state.array.tile_index(col, 2);
     let slave = &mut state.array.tiles[ct].stream_switch.slaves[ss_compute::SOUTH_SLAVE_START as usize];
-    while slave.push(0x5157_0000) {}
-    assert!(
-        state.array.tiles[mt].stream_switch.masters[ss_mem_tile::NORTH_MASTER_START as usize].push(0xFEED)
-    );
+    while slave.preload_with_tlast(0x5157_0000, false) {}
+    assert!(state.array.tiles[mt].stream_switch.masters[ss_mem_tile::NORTH_MASTER_START as usize]
+        .preload_with_tlast(0xFEED, false));
 }
 
 fn north_master_words(state: &DeviceState, col: u8) -> usize {
     let mt = state.array.tile_index(col, 1);
-    state.array.tiles[mt].stream_switch.masters[ss_mem_tile::NORTH_MASTER_START as usize]
-        .fifo
-        .len()
+    state.array.tiles[mt].stream_switch.masters[ss_mem_tile::NORTH_MASTER_START as usize].occupancy()
 }
 
 #[test]

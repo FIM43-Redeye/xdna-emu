@@ -271,9 +271,9 @@ impl TileArray {
 
     /// Drain pending control packet read responses into TileCtrl slave ports.
     ///
-    /// Called during each routing cycle. Pushes as many queued response words
-    /// as the TileCtrl slave FIFO can accept, respecting backpressure.
-    /// Returns the number of words injected.
+    /// Called during each routing cycle. Pushes the next queued response word
+    /// when the TileCtrl slave port's first stage is ready (one word a cycle),
+    /// respecting backpressure. Returns the number of words injected.
     pub fn drain_ctrl_responses(&mut self) -> usize {
         let mut words_injected = 0;
 
@@ -290,13 +290,18 @@ impl TileArray {
                 None => continue,
             };
 
-            while !self.tiles[i].pending_ctrl_response.is_empty()
-                && self.tiles[i].stream_switch.slaves[slave_idx].can_accept()
-            {
-                let (word, tlast) = self.tiles[i].pending_ctrl_response.pop_front().unwrap();
-                self.tiles[i].stream_switch.slaves[slave_idx].push_with_tlast(word, tlast);
-                words_injected += 1;
+            // One word a cycle into the TileCtrl slave's first stage, when it is ready; a quiet switch
+            // holds the first one (`quiet_hold`).
+            if !self.tiles[i].stream_switch.slaves[slave_idx].can_accept() {
+                continue;
             }
+            if self.holds_crossing(i, super::quiet_hold::Crossing::Into(slave_idx)) {
+                self.note_hold(i);
+                continue;
+            }
+            let (word, tlast) = self.tiles[i].pending_ctrl_response.pop_front().unwrap();
+            self.tiles[i].stream_switch.slaves[slave_idx].push_with_tlast(word, tlast);
+            words_injected += 1;
         }
 
         words_injected
