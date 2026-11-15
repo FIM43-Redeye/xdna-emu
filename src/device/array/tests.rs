@@ -2270,3 +2270,146 @@ mod parked_drain {
         assert!(gaps_awake.is_empty(), "awake: {awake:?}");
     }
 }
+
+// -- Where a circuit stream's ports run and stall: the stage-separation rows --------------------------------
+//
+// Silicon (NPU1, stage-separation probe, three rounds identical): a circuit stream from (c,2)'s MM2S north to an
+// S2MM, traced at the source switch's DMA slave, its North master and the next switch's North master. A quiet
+// switch's hold at a port boundary, travelling back through register slices of 2 words a stage cycle by cycle,
+// gives the source master a pattern of its own: two hops with both far switches quiet put one gap on the source
+// slave per hold, but only the first on the source master (its slices absorb the second), and none on the hop
+// master. A fresh master into an awake switch adds nothing (latency 4: no per-master first-word charge).
+mod stage_separation {
+    use super::*;
+    use crate::device::dma::BdConfig;
+    use crate::device::host_memory::HostMemory;
+    use xdna_archspec::aie2::stream_switch::compute;
+
+    const COL: u8 = 1;
+    const AWAKE: u8 = 12; // 2^12 idle cycles: never engages within a test
+    const GATED: u8 = 3; // 2^3: engaged after the warm-up
+    const GO: usize = 5;
+
+    /// Cycles a port moved a word: the source switch's DMA 0 slave, its North master, and the North master of
+    /// every switch between it and the receiver.
+    struct Beats {
+        slave: Vec<u32>,
+        masters: Vec<Vec<u32>>,
+    }
+
+    /// One BD of `words` words from (COL, 2)'s MM2S 0 north on circuit routes into (COL, `receiver`)'s S2MM 0,
+    /// held on the GO lock through a warm-up that engages the switches of the rows in `quiet`.
+    fn circuit_north(words: u32, receiver: u8, quiet: &[u8]) -> Beats {
+        let mut array = TileArray::npu1();
+        let mut host = HostMemory::new();
+        array.clock_mut().ungate_all();
+        for row in 2..=receiver {
+            let period = if quiet.contains(&row) { GATED } else { AWAKE };
+            array.clock_mut().set_adaptive_abort_period(COL, row, period);
+            let from = if row == 2 {
+                compute::DMA_SLAVE_START
+            } else {
+                compute::SOUTH_SLAVE_START
+            };
+            let to = if row == receiver {
+                compute::DMA_MASTER_START
+            } else {
+                compute::NORTH_MASTER_START
+            };
+            array
+                .tile_mut(COL, row)
+                .stream_switch
+                .configure_local_route(from as usize, to as usize);
+        }
+        let rx = array.tile_index(COL, receiver);
+        array.dma_engines[rx]
+            .configure_bd(0, BdConfig::simple_1d(0x4000, 4096))
+            .unwrap();
+        array.dma_engines[rx].start_channel(0, 0).unwrap();
+        let src = array.tile_index(COL, 2);
+        let bd = BdConfig::simple_1d(0x400, words * 4).with_acquire(GO as u8, 1);
+        array.dma_engines[src].configure_bd(1, bd).unwrap();
+        array.dma_engines[src].start_channel(2, 1).unwrap(); // combined channel 2 = MM2S 0
+        for _ in 0..40 {
+            array.step_data_movement(&mut host);
+        }
+        for row in 2..=receiver {
+            assert_eq!(
+                array.clock().is_adaptive_ss_engaged(COL, row),
+                quiet.contains(&row),
+                "({COL},{row}) at GO"
+            );
+        }
+        array.tiles[src].locks[GO].value = 1;
+        let hops: Vec<usize> = (2..receiver).map(|row| array.tile_index(COL, row)).collect();
+        let north = compute::NORTH_MASTER_START as usize;
+        let mut beats = Beats { slave: Vec::new(), masters: vec![Vec::new(); hops.len()] };
+        for step in 0..400 {
+            array.step_data_movement(&mut host);
+            if array.tiles[src].stream_switch.slaves[compute::DMA_SLAVE_START as usize].cycle_beat {
+                beats.slave.push(step);
+            }
+            for (k, &t) in hops.iter().enumerate() {
+                if array.tiles[t].stream_switch.masters[north].cycle_beat {
+                    beats.masters[k].push(step);
+                }
+            }
+            if beats.masters.last().unwrap().len() == words as usize {
+                return beats;
+            }
+        }
+        panic!("the stream did not arrive");
+    }
+
+    /// Run / gap string of a port's beats, e.g. "r8 g1 r24".
+    fn rg(beats: &[u32]) -> String {
+        let mut out = Vec::new();
+        let mut run = 1;
+        for w in beats.windows(2) {
+            if w[1] == w[0] + 1 {
+                run += 1;
+            } else {
+                out.push(format!("r{run} g{}", w[1] - w[0] - 1));
+                run = 1;
+            }
+        }
+        out.push(format!("r{run}"));
+        out.join(" ")
+    }
+
+    /// (first, last) word's cycles from the source slave to `master`.
+    fn latency(slave: &[u32], master: &[u32]) -> (u32, u32) {
+        (master[0] - slave[0], master.last().unwrap() - slave.last().unwrap())
+    }
+
+    /// sc2: two hops, both far switches quiet, 32 words.
+    #[test]
+    #[ignore = "the FIFO + countdown model gaps the source master with the slave"]
+    fn two_quiet_hops_gap_the_source_master_once_and_the_hop_master_never() {
+        let b = circuit_north(32, 4, &[3, 4]);
+        assert_eq!(rg(&b.slave), "r8 g1 r8 g1 r16", "source slave");
+        assert_eq!(rg(&b.masters[0]), "r8 g1 r24", "source master");
+        assert_eq!(rg(&b.masters[1]), "r32", "hop master");
+        assert_eq!(latency(&b.slave, &b.masters[0]), (5, 4), "source slave -> source master");
+        assert_eq!(latency(&b.slave, &b.masters[1]), (10, 8), "source slave -> hop master");
+    }
+
+    /// sf1: a master that has not carried a word for a long time, into an awake switch: 4 cycles, no charge.
+    #[test]
+    fn a_fresh_master_into_an_awake_switch_takes_four_cycles() {
+        let b = circuit_north(16, 3, &[]);
+        assert_eq!(rg(&b.slave), "r16");
+        assert_eq!(rg(&b.masters[0]), "r16");
+        assert_eq!(latency(&b.slave, &b.masters[0]), (4, 4));
+    }
+
+    /// c: one hop, source and far switch quiet.
+    #[test]
+    #[ignore = "the FIFO + countdown model gaps the source master with the slave"]
+    fn one_quiet_hop_gaps_the_source_slave_and_not_its_master() {
+        let b = circuit_north(16, 3, &[2, 3]);
+        assert_eq!(rg(&b.slave), "r8 g1 r8", "source slave");
+        assert_eq!(rg(&b.masters[0]), "r16", "source master");
+        assert_eq!(latency(&b.slave, &b.masters[0]), (5, 4));
+    }
+}
