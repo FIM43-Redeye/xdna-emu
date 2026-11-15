@@ -643,11 +643,13 @@ BD's grant g0 (its STALLED_LOCK falls).
       memtile switch's hold) the S2MM's own ingress takes words while its BD waits on the lock, so the gap comes
       6 words into the restart, the words parked between the memtile's master and the S2MM (compute South slave
       2 stages, DMA master 1), as silicon's turns_walkers restarts show (r6 g1 r42 in all 214 split restarts;
-      `a_lock_held_compute_s2mm_restart_has_a_gap_six_words_in_when_the_memtile_was_quiet`). With the registered
-      S2MM ingress ready of 2026-11-15 the memtile restarts at grant + 6 / + 7 / + 8 (both awake / one quiet /
-      both quiet) as on silicon (`the_memtile_restarts_six_seven_or_eight_cycles_after_the_grant`), and the gap's
-      starvation cycle at grant + 9 / + 10 against silicon's + 8 / + 9: **open**, one cycle late (no first take
-      after the grant fits both). Before the stage model (2026-11-14 run, below) it was two late. Re-run against
+      `a_lock_held_compute_s2mm_restart_has_a_gap_six_words_in_when_the_memtile_was_quiet`). With the stage model
+      the gap's starvation cycle lands at grant + 8 / + 9 as on silicon (mr memtile side 61 / 61 runs, finish and
+      starvation; `the_restart_gap_starves_the_s2mm_at_grant_plus_8_or_9`), and the memtile North master restarts
+      at grant + 5 / + 6 / + 7 (both awake / one quiet / both quiet) against silicon's + 6 / + 7 / + 8: **open**,
+      one cycle early. A registered S2MM ingress ready (tried 2026-11-15) fixes the memtile beats and puts every
+      S2MM finish and starvation one cycle late (sw, sl, mr, mq), so the compute and memtile S2MM keep their
+      same-cycle ready. Before the stage model (2026-11-14 run, below) it was two late. Re-run against
       silicon (emulator before / after, same case, run by run): the finish level of every run whose memtile
       switch was quiet now matches (mr memtile side 0 / 59 -> 59 / 59 on the level, mq 22 -> 31 of 51 runs),
       but the starvation cycle the hold raises lands at grant + 10 / + 11 where silicon's is at + 8 / + 9; the
@@ -1106,7 +1108,8 @@ The model now (`src/device/stream_switch/`, `src/device/array/routing.rs`; regis
 - the inter-tile wire is the boundary between a master's last stage and the neighbour's slave's first,
   with no latency (`INTER_TILE_HOP_LATENCY` 0) and no storage;
 - sinks take a word from their master's last stage: the S2MM when its ingress was ready at the start of
-  the cycle (registered on every tile kind since 2026-11-15), the core's input buffer when it has room;
+  the cycle (registered) on a shim; a compute or memtile S2MM takes in the cycle its write frees a slot (a
+  registered ready there puts every lock-probe finish one cycle late, 2026-11-15); the core's input buffer when it has room;
 - sources hand off into the slave port's first stage, one word a cycle: the core's stream output buffer (3
   words since 2026-11-11, 1 before), the trace units, the control-response queue and the MM2S's 1-word hand-off (`MM2S_OUTPUT_REGISTER_DEPTH`, was a 4-word second slave FIFO, and since
   2026-11-11 part of the MM2S's own Running / backpressure state); a staged MM2S word carries the data

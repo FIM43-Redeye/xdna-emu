@@ -770,6 +770,35 @@ impl DmaEngine {
         matches!(&self.channels[ch].fsm, ChannelFsm::Transferring { transfer } if self.uses_granule_writer(transfer))
     }
 
+    /// Whether a compute or memtile S2MM channel takes a word from its switch's DMA master this
+    /// cycle: a slot this cycle's write freed takes a beat in the same cycle. The registered
+    /// ready of `can_accept_stream_in_for_routing` (the shim's form) is not applied here: on a
+    /// compute or memtile switch the one cycle a restart costs is the switch's own hold while
+    /// its adaptive gate is engaged (`TileArray::route_tile_switches_to_dma`), not a register in
+    /// the S2MM. Silicon (sw probe, NPU1, 2026-11-13): a lock-parked own-tile S2MM restart
+    /// finishes at grant + 54, its feeding MM2S's backpressure falling at + 5 and no
+    /// STREAM_STARVATION, while a compute-local transfer keeps the switch awake (9 / 9 runs);
+    /// + 55 / + 6 / starvation at + 2 when the switch is quiet (9 / 9).
+    pub fn can_accept_stream_in_same_cycle(&self, channel: u8) -> bool {
+        if self
+            .channels
+            .get(channel as usize)
+            .map_or(false, |c| c.bd_switch_accept_block > 0)
+        {
+            return false;
+        }
+        let cap = self.channel_input_capacity(channel);
+        let current = self.stream_in.get(channel as usize).map_or(0, |q| q.len());
+        let drained = self.stream_in_drained_this_cycle.get(channel as usize).copied().unwrap_or(0);
+        if self.channels.get(channel as usize).map_or(false, |c| c.accept_awaiting_drain)
+            && current + drained > 0
+            && !self.drain_gate_open(channel as usize)
+        {
+            return false;
+        }
+        current < cap
+    }
+
     /// Check if a specific S2MM channel can accept a word from the routing phase.
     ///
     /// Like `can_accept_stream_in_for_channel` but enforces the registered-FIFO

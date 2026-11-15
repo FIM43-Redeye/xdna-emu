@@ -1190,9 +1190,13 @@ prod_srcP={} prod_srcC={} consA_dP={} consA_dC={} consA_jP={} consA_jC={}",
                     // on offer to it (from the skid stage or this master port). Decided on
                     // occupancy alone, before the accept, whatever else refuses the beat.
                     dma.note_ingress_offer(ch, offered);
-                    // The ingress ready is registered, like every stage boundary's: a slot this
-                    // cycle's write frees takes a word from the next cycle on.
-                    let accepts = dma.can_accept_stream_in_for_routing(ch);
+                    // An awake compute or memtile switch hands the S2MM a word in the cycle its write
+                    // freed a slot; the shim keeps the registered ready.
+                    let accepts = if is_shim {
+                        dma.can_accept_stream_in_for_routing(ch)
+                    } else {
+                        dma.can_accept_stream_in_same_cycle(ch)
+                    };
                     if !accepts {
                         // The TREADY gap still elapses on an idle cycle: it is a timed
                         // deassert, not a response to the offer.
