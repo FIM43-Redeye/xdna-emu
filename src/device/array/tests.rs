@@ -2214,6 +2214,17 @@ mod parked_drain {
         assert_eq!(restart_gaps(&awake.beats), Vec::<u64>::new(), "awake: {:?}", awake.beats);
     }
 
+    /// The memtile North master's first beat after the grant: + 6 with both switches awake, + 7 with one of
+    /// them quiet, + 8 with both (silicon, memtile-fed lock probes mq / mr, one value per level in every run):
+    /// the S2MM's pull reaches the memtile one stage a cycle, and each quiet switch holds it once.
+    #[test]
+    fn the_memtile_restarts_six_seven_or_eight_cycles_after_the_grant() {
+        assert_eq!(lock_held_compute_restart(AWAKE, AWAKE).memtile_beat, 6);
+        assert_eq!(lock_held_compute_restart(QUIET, AWAKE).memtile_beat, 7);
+        assert_eq!(lock_held_compute_restart(AWAKE, QUIET).memtile_beat, 7);
+        assert_eq!(lock_held_compute_restart(QUIET, QUIET).memtile_beat, 8);
+    }
+
     /// Silicon (the same probes): the gap is a STREAM_STARVATION cycle at grant + 8 with only the memtile quiet,
     /// + 9 with both. The stage model puts it one cycle later (+ 9 / + 10): no choice of the S2MM's first take
     /// after its grant fits both these and the memtile beats above (the stage simulator found the same).
