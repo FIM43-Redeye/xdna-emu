@@ -30,10 +30,10 @@ matches reality.
 | Path | Purpose |
 |------|---------|
 | `state/` | `DeviceState` -- applies `DeviceOp` to the array; per-tile compute/memtile dispatch and effects |
-| `array/` | `TileArray` -- the device tile grid, with control + DMA + routing helpers; `crossing_hold`: a quiet compute or memtile switch holds a stream's first word one cycle and sends the hold back to the source MM2S port, and every packet-routed switch holds each packet one cycle at its packet stage (both as stalls of the source MM2S port); a parked word leaving a quiet switch sends its hold down the circuit route to the S2MM draining the path (a gap at the drain's slot 8k; not through packet routes) |
+| `array/` | `TileArray` -- the device tile grid, with control + DMA + routing helpers; `routing`: one synchronous stream cycle (below); `quiet_hold`: a quiet compute or memtile switch holds one cycle every word that would cross one of its ports, and wakes (the source port's stall at slot 8k, the drain's gap at slot 8k and the packet stage's slot 8k + 4 are the register slices' back-pressure, not separate rules) |
 | `tile/` | `Tile` state: memory, locks, registers, edge config, per-tile streams, core state |
 | `dma/` | DMA engine: BDs, transfer state machine, addressing, timing, stream I/O, FIFO, token, compression; the compute MM2S word clock (`word_clock.rs`) and lock port (`lock_port.rs`), channel-level state that sequences the BD chain and requests its locks ahead of the FSM |
-| `stream_switch/` | Per-tile and global stream routing |
+| `stream_switch/` | Per-tile stream switch: ports as register slices (`Stage`, `port_stages`), the circuit and packet crossbars, the switch FIFOs, the static route graph |
 | `regdb/` | Register database glue (consumes the AM025 JSON via xdna-archspec) |
 | `events/` | Event tracking (broadcasts, timer-triggered events, port events) |
 | `perf_counters/` | Performance counter banks (per-tile) |
@@ -69,6 +69,26 @@ matches reality.
 - `DmaEngine` -- per-tile DMA with 16 BDs and 4 channels
 - `HostMemory` -- DDR simulation with `MemoryRegion` tracking
 - `ArchHandle` -- runtime arch indirection (Aie2 vs Aie2P)
+
+## Stream movement: one cycle
+
+Every stream port is a chain of register slices of 2 words, one per cycle of its AM020 latency
+(`stream_switch::port_stages`); a slice's ready is registered (room at the start of the cycle), it takes
+one word a cycle, and a word leaves no earlier than the cycle after it entered. Storage and latency of a
+path (8 words / 4 cycles an external crossing, 6 / 3 local to local) follow from that.
+`TileArray::step_data_movement` runs one cycle in this order:
+
+1. every port latches its slices' readies and clears its trace flags (`begin_routing_cycle`);
+2. lock requests and arbitration, then the DMA engines step (MM2S hand-offs fill, S2MMs write);
+3. `route_streams`: sources push into their slave ports' first slices (MM2S, core output, trace units,
+   control responses), each switch moves its words (`StreamSwitch::step`: port slices, switch FIFOs,
+   packet and circuit crossbars), the inter-tile wires carry a master's last slice into the neighbour's
+   slave, and the sinks take from their masters (S2MM, core input, control unit); then PORT_STALLED;
+4. cascade, then the adaptive clock-gate counters (a compute or memtile switch counts words crossing
+   its ports and the holds of `quiet_hold`; a shim counts held words too).
+
+Every boundary in step 3 is decided against the readies of step 1, so the order of its sub-steps and
+of the tiles does not change what moves.
 
 ## Tile Types
 

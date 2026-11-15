@@ -567,11 +567,14 @@ BD's grant g0 (its STALLED_LOCK falls).
       send the first word in the cycle it offers it, which the own rows carry); the hold of the switch k hops out
       reaches the port as one stalled cycle at the stream's slot 8k (first word + 8k, one later for every cycle the
       port has stalled since), whether the switches between were quiet or kept awake, and a slot on the stream's
-      idle cycle absorbs it. Model (`TileArray`, `crossing_hold`): a quiet switch refuses its own MM2S's first
-      offer, holds a word crossing in for one cycle and sends the hold back toward the source one switch at a
-      time (3 cycles a hop, over the crossing the word came in by), and a hold that reaches the port takes its
-      slot; a word parked in a quiet switch leaves one cycle late (toward its S2MM or a neighbour). The idle
-      detector of a compute or memtile switch counts words crossing its ports, not words held in it. Two details
+      idle cycle absorbs it. **Emergent from the stage model since 2026-11-15** (row "Stream buffering and
+      latency"): a quiet switch holds one cycle every word that would cross one of its ports (`quiet_hold`: into
+      a slave, including its own MM2S's first offer, or out of a master), and nothing else; the slot 8k, its push
+      by earlier stalls and its absorption on an idle cycle are the register slices' back-pressure, a stage a
+      cycle over 4k stages of 2 words. (2026-11-14 to 2026-11-15 the hold was carried back to the port as a
+      pulse, 3 cycles a hop, and placed at the port's slot by bookkeeping; the slack, crossing-wake, split-head
+      and depth-probe unit rows keep their numbers without it.) The idle detector of a compute or memtile switch
+      counts words crossing its ports, not words held in it. Two details
       the slots need: a BD boundary's idle cycle follows the BD's last word at the port (it does not elapse while
       the word is refused), and a granule's egress release counts from the cycle its last word leaves the port.
       Emulator against silicon (same case, run by run, before -> after): outward rows 3 / 66 -> 63 / 66 (the
@@ -579,13 +582,17 @@ BD's grant g0 (its STALLED_LOCK falls).
       10 / 30 -> 29 / 30, v3 13 / 33 -> 32 / 33 (the two misses: a silicon trace packet two cycles before the
       head woke the source switch; the emulator has none there), v3's split heads 0 / 12 -> 12 / 12, slack 6 / 48
       -> 48 / 48; own rows, banked chain rows, the absorb rows and the in-scope sets unchanged. A packet-routed
-      hop holds and passes the pulse on like a circuit one (2026-11-14): the pulse follows the packet rules back to
-      the slave whose packet they last routed to the master (`StreamSwitch::packet_feeders`). Silicon: the memtile
+      hop passes the hold's back-pressure on like a circuit one (the packet crossbar is a stage boundary too;
+      2026-11-14 the pulse followed the packet rules back instead). Silicon: the memtile
       packet_flow / fanin / fanout p4 streams into a quiet (0,2) and fanout p6 into a quiet (0,3) stall at slot 8 and
       16, the compute probe's stream A into a quiet (0,3) at slot 8; the pulse had ended at any packet-routed master
-      (`a_quiet_packet_switched_hop_holds_the_port_at_slot_8`). Unmeasured, so not modelled: holds through shim
-      switches (a pulse stops there), and what a passing hold does to the switches between (the port's stall is
-      what the measurements show).
+      (`a_quiet_packet_switched_hop_holds_the_port_at_slot_8`). What the back-pressure does to the ports between
+      is what the slices give: the stage-separation probe (circuit, 2026-11-14, three rounds identical) shows it
+      on silicon and the model reproduces it, the two-hop route with both far switches quiet putting r8 g1 r8 g1
+      r16 on the source slave, r8 g1 r24 on the source master and r32 on the next master, latencies 5..4 and
+      10..8; one quiet hop r8 g1 r8 on the slave and r16 on the master; a fresh master into an awake switch 4
+      cycles, no per-master charge (`stage_separation` tests). Shim switches hold nothing and pass back-pressure
+      on like any switch.
     - *Packet stage hold* (**modelled** 2026-11-14). Every switch that routes a stream through packet rules, a
       shim switch included, holds each packet one cycle at its packet stage, whatever its quiet state; the hold
       reaches the source port as a one-cycle stall at the packet's slot 8k + 4 (counted from its header) for the
@@ -598,22 +605,26 @@ BD's grant g0 (its STALLED_LOCK falls).
       8 12 and stream B 4; it holds a second packet through the same arbiter one cycle behind the first and at a
       pass-through switch that keeps the header (fanout p6's (0,2)), so it is neither quiet-state nor
       header-drop dependent. A stream blocked at a shared arbiter of its own source switch gets 4 words out
-      before it stops (fanin p6, probe B behind A), the emulator's slave port depth. Model (`crossing_hold`,
-      `note_packet_word`): when a word that opens a packet leaves an MM2S port, the port takes one hold for every
-      packet-routed switch on the packet's configured route (`packet_stage_hops`, every branch of a multicast),
-      at the slots above; slots count as for the slave-side hold. In the switch, the packet rules take a header
-      one cycle after it won its arbiter (`StreamSwitch::packet_stage_held`; the arbiter stays with it), so the
-      stream leaves every packet-routed switch one cycle later and contiguous: the receiver takes it without a gap,
+      before it stops (fanin p6, probe B behind A), the emulator's slave port depth. Model: the packet rules take
+      a header one cycle after it won its arbiter (`StreamSwitch::packet_stage_held`; the arbiter stays with it),
+      and since 2026-11-15 that hold's back-pressure through the register slices is the port's stall at slot
+      8k + 4 (the port-side holds of 2026-11-14, one per packet-routed switch on the configured route, are gone).
+      The packet crossbar moves a word from the slave's last stage into each target master's first stage, one a
+      cycle; a multicast branch that is not ready keeps a copy in a skid its siblings do not wait for (the
+      reconverging-multicast deadlock), a unicast packet has none. Packet timing beyond that (where the header's
+      cycle sits, the arbiter stage, the header dwell behind a waiting arbiter) is not stage exact yet: the
+      packet-gap probe's master row and the arbiter hand-over rows stay open. The stream leaves every
+      packet-routed switch one cycle later and contiguous: the receiver takes it without a gap,
       as silicon's memtile S2MM ports take the compute tile's and the shim's packet streams while their sources
       stall at 4 and 12 (`the_receiver_takes_a_held_packet_without_a_gap`; a port-only version gave the receivers
       the sources' gaps). The stage's position is not modelled: the emulator's packet rules otherwise move a word
       through a switch in the cycle it arrives (1 cycle from the source slave to its master against silicon's 6
       in the compute probe), so the master of the source switch shows the port's slot-4 gap late and contiguous
       where silicon shows it in place, and a header behind a shared arbiter starts 4 cycles sooner than on
-      silicon (probe B behind A). The switch's hold acts on every packet, trace and control packets included;
-      the port stall only at MM2S ports: the trace units, the core's stream output and control-packet responses
-      push into their slave ports without a one-word-per-cycle port (a trace packet's first 4 words enter in one
-      cycle), so a port stall there would be absorbed; those sources need a port model first.
+      silicon (probe B behind A). The switch's hold acts on every packet, trace and control packets included.
+      Since 2026-11-15 the trace units, the core's stream output and control-packet responses push one word a
+      cycle into their slave port's first stage like an MM2S, and a quiet switch holds their first word there;
+      their buffers in front of the port absorb the back-pressure (their own port timing is not measured).
       Unit tests `every_packet_switched_hop_holds_the_port_at_slot_8k_plus_4`,
       `the_quiet_hold_and_the_packet_stage_holds_interleave_by_slot`,
       `the_packet_stage_holds_each_packet_from_its_own_header`.
@@ -623,15 +634,20 @@ BD's grant g0 (its STALLED_LOCK falls).
       + 14 for a memtile source, at + 14 and + 23 for a compute source (18 bridge variants, three captures
       each). That is the hold of each quiet switch k = 1, 2 hops up the route from the S2MM's switch, as a gap at
       the drain's slot 8k (one later for every gap before it); the shim's own switch does not hold. Model
-      (`crossing_hold::launch_drain_hold`, `drain_hold_due`): the first parked word to leave a quiet compute or
-      memtile switch leaves one cycle late, as before, and its hold follows the circuit route down to the
-      S2MM, whose master then passes it no word at that slot. The emulator's switches move a draining backlog
-      with a word or two of slack behind its head, where silicon's move in lockstep, so the late word alone
-      would not show. Tests: `parked_drain` (+ 14; + 14, + 23; four switches + 14, + 23, + 32, the prediction;
+      **Emergent from the stage model since 2026-11-15**: the first parked word to leave a quiet compute or
+      memtile switch leaves one cycle late (`quiet_hold`), and a full chain of 2-word slices drains in lockstep,
+      each stage starting one cycle after the one in front of it, so the late word is a gap at the drain's slot
+      8k. (2026-11-14 the old FIFO-and-countdown switches left a word or two of slack behind a draining head, and
+      the hold was carried down the route to the S2MM by bookkeeping.) Tests: `parked_drain` (+ 14; + 14, + 23; four switches + 14, + 23, + 32, the prediction;
       awake or short park: no gap). Into a compute S2MM (the memtile-fed lock probes `mq-*` / `mr-*`, k = 1, the
-      memtile switch's hold) the S2MM's own ingress takes words while its BD waits on the lock, so the drain's
-      slots count from its first word after the park, not from that fill
-      (`a_lock_held_compute_s2mm_gets_the_memtile_switch_hold_eight_words_after_its_restart`). Re-run against
+      memtile switch's hold) the S2MM's own ingress takes words while its BD waits on the lock, so the gap comes
+      6 words into the restart, the words parked between the memtile's master and the S2MM (compute South slave
+      2 stages, DMA master 1), as silicon's turns_walkers restarts show (r6 g1 r42 in all 214 split restarts;
+      `a_lock_held_compute_s2mm_restart_has_a_gap_six_words_in_when_the_memtile_was_quiet`). With the registered
+      S2MM ingress ready of 2026-11-15 the memtile restarts at grant + 6 / + 7 / + 8 (both awake / one quiet /
+      both quiet) as on silicon (`the_memtile_restarts_six_seven_or_eight_cycles_after_the_grant`), and the gap's
+      starvation cycle at grant + 9 / + 10 against silicon's + 8 / + 9: **open**, one cycle late (no first take
+      after the grant fits both). Before the stage model (2026-11-14 run, below) it was two late. Re-run against
       silicon (emulator before / after, same case, run by run): the finish level of every run whose memtile
       switch was quiet now matches (mr memtile side 0 / 59 -> 59 / 59 on the level, mq 22 -> 31 of 51 runs),
       but the starvation cycle the hold raises lands at grant + 10 / + 11 where silicon's is at + 8 / + 9; the
@@ -641,8 +657,10 @@ BD's grant g0 (its STALLED_LOCK falls).
       the emulator has no such traffic. sw 18 / 18 and the sl fit 114 / 114 are unchanged; sl's camp on S2MM 1
       now has silicon's bank-0 conflict stamps (0 / 5 -> 5 / 5) and silicon's second starvation cycle, also two
       cycles late (+ 11 against + 9).
-      Circuit routes only: a packet-routed hop on the way down ends the drain hold, and a word leaving a master
-      the packet rules feed launches none; the circuit switches below a packet hop keep theirs. The packet stage
+      Through packet routes too since 2026-11-15 (2026-11-14 a packet-routed hop ended the carried hold): a
+      parked path drains with the same gaps whichever rules route it, as silicon's 3-way packet merge
+      (packet_flow_same_id_merge_3way: + 14, + 23 at its shim S2MM) does
+      (`a_parked_path_through_a_packet_route_drains_like_a_circuit_one`). The packet stage
       hold and the quiet-switch hold over packet hops stay as they are: a circuit receiver below a quiet packet
       hop takes the stream without a gap (`a_parked_path_through_a_packet_route_drains_without_a_drain_hold`,
       `a_packet_routed_switch_drops_only_the_holds_whose_walk_it_ends`,
@@ -1029,16 +1047,17 @@ pattern distance -386 (start arm alone +4537). All 60 runs pass.
   merge's first source), one 3-cycle pulse at + 14 on multi_source_packet_flow. The offsets are 6 + 9k - 1:
   the shim switch's 8 words drain from + 6, and each non-shim switch on the path, quiet since the path parked
   (no crossing for 195..290 cycles, more than its 128-cycle abort period), holds the first word that crosses it
-  for one cycle (the quiet-switch hold, `crossing_hold.rs`). **Modelled 2026-11-14** (the drain hold, row
+  for one cycle (the quiet-switch hold, `quiet_hold.rs`). **Modelled 2026-11-14** (the drain hold, row
   "Outward-route port stall"): a switch holding parked words was already quiet in the emulator (its idle
   detector counts crossings, not held words), but two things hid the hold. The shim S2MM took two words from
   its START_TASK, before its stream side opened at + 6, so two words crossed the memtile switch early and woke
   it before the drain; the stream side now takes nothing before + 6 (its ingress opens the cycle before, its
   ready being registered, so a waiting word is read at + 6). And a draining backlog in the emulator's switches
   keeps a word or two of slack behind its head (registered hand-offs), which swallows a one-cycle hold: the
-  hold is carried down the route to the S2MM as a gap at its stream's slot 8k for the switch k hops up from
-  the S2MM's own, the mirror of the source-side pulse. multi_source_packet_flow's 3-cycle pulse (two packet
-  sources merging) is packet arbitration and stays open.
+  hold was carried down the route to the S2MM as a gap at its stream's slot 8k for the switch k hops up from
+  the S2MM's own, the mirror of the source-side pulse. Since 2026-11-15 the gap is emergent: the register
+  slices drain a full path in lockstep (row "Stream buffering and latency"). multi_source_packet_flow's 3-cycle
+  pulse (two packet sources merging) is packet arbitration and stays open.
 - core_dmas/dma_configure_task_lock: the emulator's runtime sequence starts the shim task 1086 cycles after the
   compute MM2S (silicon: a few hundred), so the data is already waiting and the level never rises: the
   interpreter backend's sequence timing.
@@ -1054,8 +1073,8 @@ cycle later throughout.
 | MM2S first-offer one-cycle refusal | Silicon refuses the first offer of a BD started from idle for one cycle, visible as a 1-cycle `STREAM_BACKPRESSURE` pulse at START_TASK + 11 + min(N, 4) (+1 on the memtile; N = 1, 2, 4, 8, 16, 40: 12 / 13 / 15 / 15 / 15 / 15), and the first word reaches the S2MM one cycle later than when it is absent (19 against 18 compute, 20 against 19 memtile). Whether it is present is not predictable: present in both runs for a single BD of N = 1..8, 16 and 40 on both tiles, in the second to fourth task of four one-BD tasks (`t4x4`) on both tiles, and in the second task of two (`t8x2`) on both tiles; absent in both runs for four chained BDs (`c4x4`) on both tiles, for the first task of `t4x4` on both tiles and for two chained BDs (`c8x2`) on the memtile; present in one run and absent in the other for `c8x2` on a compute tile and for the first task of `t8x2` on both tiles. The emulator never refuses. | `src/device/dma/engine/stepping.rs` (`staged_mm2s_cycle`) | **OPEN, mechanism unknown; not modelled by heuristic.** `n4` (present) and the first `t4x4` task (absent) differ only in what the runtime sequence does after the start. Possibly related to the adaptive clock gate below (under investigation). | confirmed (presence per case) |
 | S2MM `STREAM_STARVATION` while lock-stalled | A S2MM whose BD waits on a lock reads `STREAM_STARVATION` high from before the MM2S starts until its first word arrives (with the first-offer refusal present it falls at START_TASK + 19 on a compute tile and + 20 on the memtile for N >= 4, + 16 / 17 compute for N = 1 / 2; one cycle earlier when the refusal is absent). | `src/device/dma/engine/stream_io.rs` | **OPEN.** The emulator raises no starvation in that state, so the level has no counterpart in a trace of such a tile. | confirmed |
 | S2MM `STALLED_LOCK` rise after START_TASK | On silicon `STALLED_LOCK` of a S2MM whose BD waits on a lock rises 9 cycles after START_TASK (6 for N = 1 and 7 for N = 2, length-dependent), three cycles after its `STREAM_STARVATION` (+6), i.e. the lock path has a BD-fetch latency (all 138 runs, both tile kinds). | The emulator raises `STALLED_LOCK` at START_TASK + 0: no BD-fetch latency on the lock path. | `src/device/dma/engine/stream_io.rs` | **OPEN.** The two levels are anchored separately; neither is modelled at its silicon offset. | confirmed |
-| Adaptive stream-switch clock gating: wake latency | Which switches hold a word one cycle after an idle stretch (no-data trace probe, trace packets 135..400 idle cycles apart against 48): core trace -> memtile -> shim S2MM +2, the same route on through the next column's shim +2, memtile trace -> shim +1, shim trace -> next column's shim +0; the shim's own packets into its own S2MM +0 after thousands of quiet cycles (three bridge captures). So a quiet compute or memtile switch costs the first word one cycle, the source's own switch included, and a quiet shim switch costs nothing. The idle threshold (128 in the emulator) and the backpressure pulse the compute / memtile wake raises on silicon are separate rows. | `src/device/array/routing.rs` (`step_tile_switches_impl`), `src/device/clock_control/mod.rs` | **MODELLED 2026-11-12** for those charges: a crossing word into a quiet compute or memtile switch waits one cycle (it used to cost nothing when it arrived after the first routing pass), and a quiet shim switch does not hold trace words or words from North and West. A data word of the shim's own DMA MM2S into a quiet shim switch is still held one cycle: unmeasured, kept from the earlier model (row below). The threshold is still not measured; walkers bounds a memtile's (a charge after 248 quiet cycles, none after 2). **Open (2026-11-13):** a parked feed restarts later after quiet switches on its path ("Compute S2MM after a lock grant", the memtile-fed probe: three levels, the memtile's step measured; one cycle per quiet switch, 128-cycle threshold on each: memtile (126, 129], compute (112, 129] on silicon). **Modelled 2026-11-14:** a compute or memtile switch's idle detector counts words crossing its ports, not words held in it, so a switch holding parked words goes quiet like an empty one, and the first parked word to leave it is held one cycle (`crossing_hold`; toward a draining S2MM the hold is carried down the route, row "Outward-route port stall"). The shim keeps the earlier criterion (a held word counts); it never holds. | confirmed (trace words, North / West entries) |
-| Shim switch: its own DMA's first data word after a quiet stretch | Unmeasured: whether a quiet shim switch holds the first word its own DMA MM2S offers (the entries measured so far are trace words and words from North and West, none of which it holds). | `src/device/array/routing.rs` (`step_tile_switches_impl`) | **OPEN.** The emulator holds it one cycle, the behaviour of the earlier model. | confirmable: a host-fed shim MM2S transfer after a quiet stretch against one behind a concurrent transfer |
+| Adaptive stream-switch clock gating: wake latency | Which switches hold a word one cycle after an idle stretch (no-data trace probe, trace packets 135..400 idle cycles apart against 48): core trace -> memtile -> shim S2MM +2, the same route on through the next column's shim +2, memtile trace -> shim +1, shim trace -> next column's shim +0; the shim's own packets into its own S2MM +0 after thousands of quiet cycles (three bridge captures). So a quiet compute or memtile switch costs the first word one cycle, the source's own switch included, and a quiet shim switch costs nothing. The idle threshold (128 in the emulator) and the backpressure pulse the compute / memtile wake raises on silicon are separate rows. | `src/device/array/quiet_hold.rs`, `src/device/clock_control/mod.rs` | **MODELLED 2026-11-12** for those charges: a crossing word into a quiet compute or memtile switch waits one cycle (it used to cost nothing when it arrived after the first routing pass), and a quiet shim switch does not hold trace words or words from North and West. A data word of the shim's own DMA MM2S into a quiet shim switch is still held one cycle: unmeasured, kept from the earlier model (row below). The threshold is still not measured; walkers bounds a memtile's (a charge after 248 quiet cycles, none after 2). **Open (2026-11-13):** a parked feed restarts later after quiet switches on its path ("Compute S2MM after a lock grant", the memtile-fed probe: three levels, the memtile's step measured; one cycle per quiet switch, 128-cycle threshold on each: memtile (126, 129], compute (112, 129] on silicon). **Modelled 2026-11-14:** a compute or memtile switch's idle detector counts words crossing its ports, not words held in it, so a switch holding parked words goes quiet like an empty one, and the first parked word to leave it is held one cycle (`quiet_hold`: since 2026-11-15 a rule at the switch's port boundaries, with no pass skipping; toward a draining S2MM the gap is the register slices', row "Outward-route port stall"). The shim keeps the earlier criterion (a held word counts); it never holds. | confirmed (trace words, North / West entries) |
+| Shim switch: its own DMA's first data word after a quiet stretch | Unmeasured: whether a quiet shim switch holds the first word its own DMA MM2S offers (the entries measured so far are trace words and words from North and West, none of which it holds). | `src/device/array/quiet_hold.rs` | **OPEN.** The emulator holds it one cycle, the behaviour of the earlier model. | confirmable: a host-fed shim MM2S transfer after a quiet stretch against one behind a concurrent transfer |
 | Memtile self-chained locked S2MM to MM2S hand-off | `runtime_cumsum` memtile (0,1): one 16-word BD, self-chained, re-streams k rows to the core out of the buffer the S2MM fills. Rows start 23 to 24 cycles apart on silicon (a 16-word run plus a gap of 7 to 8 on the S2MM port) against 22 in the emulator (gap 6). Silicon splits the first row of each group of rows 8 + 1 idle + 8 (6 of 7 groups in one capture, 7 of 7 in the other); the emulator never does. `PORT_RUNNING_4` interval count 46 to 48 (3 captures) against 38. | `src/device/dma/engine/` (memtile S2MM / MM2S lock hand-off) | **OPEN, mechanism unknown.** The count had matched by coincidence (43 before the 2026-11-11 timing steps) while the structure was further from silicon. | confirmed |
 | `objectfifo_deep_memtile_hold`: emulator stalls near the end of the stream | Memtile (0,1) S2MM 0 takes the 80 x 64-word transfer from the shim (the buffer is 40 deep, so the producer stalls only when buffer b + 40 arrives before buffer b is released). Silicon: 80 `PORT_RUNNING_0` runs of exactly 64 cycles in two captures; the third counts 81, one lock-stall split in buffer 79 (16, 16 idle, 48), the same shape as the emulator's. The two captures without a stall have gaps at buffer boundaries in the producer's stream (up to about 1450 cycles, at most 34 buffers resident, so not a memtile stall; inferred upstream, host or DDR side), which the emulator's gap-free producer never has. The emulator splits one or two of the last runs into 16 cycles, 65 to 69 idle cycles, then 48 (81 and 82 runs in the two emulator versions compared). | The emulator's consumer is not behind silicon but ahead of it (about 14 cycles from the first backpressure pause on: pause 17 against 30 cycles; round trip around the memtile, core-tile S2MM and core lock -3 on silicon, -17 in the emulator); arithmetic on the measured schedules says a producer with silicon's one 76-cycle gap would not stall in the emulator at buffer 78 or 79 (by 1 cycle). | `src/device/dma/engine/` | **OPEN, mostly host timing.** Most of the difference is the producer's gaps, not the memtile; silicon does stall when no gap occurs (third capture). What is left is the consumer being about 14 cycles early after the first pause (the memtile to core-tile hand-off loop). | confirmed |
 
@@ -1071,14 +1090,25 @@ of them. The emulator had counted it as storage (a crossing's budget was latency
 inter-tile wire was a 2-cycle delay line with its own 2 words of credit): 14 words and 6 cycles per
 hop.
 
-The model now (`src/device/stream_switch/`, `src/device/array/routing.rs`):
+The model now (`src/device/stream_switch/`, `src/device/array/routing.rs`; register slices since 2026-11-15):
 
-- a word crossing a switch holds a slot of its slave port for the slave's 2 cycles
-  (`STREAM_SLAVE_PORT_LATENCY`) and of its master port for the rest (`StreamPort::reserved`); a full
-  master holds it, and the slave's slots, so the slave refuses its producer;
-- the inter-tile wire has latency 0 (`INTER_TILE_HOP_LATENCY`) and no storage;
-- sources hand off into the slave port: the core's stream output buffer (3 words since 2026-11-11, 1 before)
-  and the MM2S's 1-word hand-off (`MM2S_OUTPUT_REGISTER_DEPTH`, was a 4-word second slave FIFO, and since
+- every port is a chain of register slices (`Stage`), one per cycle of its AM020 latency, each holding up
+  to 2 words (its depth spread evenly over its latency: local slave 2 stages, external slave 2, external
+  master 2, local master 1; checked for every port type by `every_port_is_latency_slices_of_two_words`).
+  A stage's ready is registered: it takes a word in a cycle only if it held fewer than 2 at the start of
+  the cycle, one word a cycle, and a word leaves no earlier than the cycle after it entered. So a crossing
+  stores its two ports' words (8 / 6) and takes their latency (4 / 3), back-pressure travels a stage a
+  cycle, and a full path drains in lockstep. Before 2026-11-15 a word crossing a switch held a slot of
+  its slave port for the slave's 2 cycles and of its master port for the rest (`StreamPort::reserved`):
+  the same sums, with storage and transit decoupled and a word or two of slack behind a draining head;
+- one synchronous cycle moves every stage boundary at most one word, against the readies latched at its
+  start: sources into their slave ports, each switch's own slices and crossbar, the wires, the sinks;
+- the inter-tile wire is the boundary between a master's last stage and the neighbour's slave's first,
+  with no latency (`INTER_TILE_HOP_LATENCY` 0) and no storage;
+- sinks take a word from their master's last stage: the S2MM when its ingress was ready at the start of
+  the cycle (registered on every tile kind since 2026-11-15), the core's input buffer when it has room;
+- sources hand off into the slave port's first stage, one word a cycle: the core's stream output buffer (3
+  words since 2026-11-11, 1 before), the trace units, the control-response queue and the MM2S's 1-word hand-off (`MM2S_OUTPUT_REGISTER_DEPTH`, was a 4-word second slave FIFO, and since
   2026-11-11 part of the MM2S's own Running / backpressure state); a staged MM2S word carries the data
   read when its granule was fetched;
 - the S2MM ingress is 15 + 1 (above; 15 + 3 until 2026-11-11), the core's stream input 1
