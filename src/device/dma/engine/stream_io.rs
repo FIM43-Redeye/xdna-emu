@@ -202,13 +202,37 @@ impl DmaEngine {
                 }
             }
         }
-        // The hand-off word belongs to the MM2S: the level is asserted while the switch's slave
-        // port refuses it, including when the staging behind it is already empty (the last word
-        // of a transfer stuck in the hand-off reads as a sustained backpressure).
-        let held = blocked;
-        if held != self.channels[ch_idx].egress_backpressure {
-            self.channels[ch_idx].egress_backpressure = held;
-            self.trace(EventType::DmaStreamStarvation { channel, active: held });
+        // STREAM_BACKPRESSURE is not decided here: whether the slave port takes the hand-off word
+        // this cycle is known only after the routing pass (`settle_egress_backpressure`).
+    }
+
+    /// STREAM_BACKPRESSURE of every compute / memtile MM2S, once this cycle's routing pass has
+    /// run: high in a cycle in which the hand-off register holds a word the slave port did not
+    /// take in that same cycle (valid and not ready at the MM2S-to-switch interface), including
+    /// when the staging behind it is already empty (the last word of a transfer stuck in the
+    /// hand-off reads as a sustained backpressure). A word the port takes this cycle leaves the
+    /// level low in this cycle.
+    ///
+    /// Silicon (all single-timer rows): an MM2S's backpressure falls in the cycle its slave port
+    /// takes the held word, not the cycle after. The own-tile lock probes (sw, sl) drop the level
+    /// at grant + 5 (awake) / + 6 (quiet), the cycle the stage model hands the word over; the
+    /// onset probes (onset-ports, prod_own / mem_own, n20 / n40, h1 = h2) put the first-word
+    /// pulse at START_TASK + 15 (compute) / + 16 (memtile) and the held onset at + 38 / + 39,
+    /// each one cycle before the level read at the start of the next DMA step.
+    ///
+    /// Without a routing pass (engine-only tests) nothing takes the word, so a held word reads
+    /// as refused.
+    pub fn settle_egress_backpressure(&mut self) {
+        if self.tile_kind.is_shim() {
+            return;
+        }
+        for ch_idx in self.s2mm_count..self.s2mm_count + self.mm2s_count {
+            let channel = ch_idx as u8;
+            let held = self.stream_out_len_for_channel(channel) > 0;
+            if held != self.channels[ch_idx].egress_backpressure {
+                self.channels[ch_idx].egress_backpressure = held;
+                self.trace(EventType::DmaStreamStarvation { channel, active: held });
+            }
         }
     }
 

@@ -162,6 +162,7 @@ impl TileArray {
         for (dma, &present) in self.dma_engines.iter_mut().zip(&self.tile_present) {
             if present {
                 dma.settle_stream_starvation();
+                dma.settle_egress_backpressure();
             }
         }
 

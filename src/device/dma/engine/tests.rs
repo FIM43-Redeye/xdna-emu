@@ -84,6 +84,8 @@ fn dma_read_only_stall_reason_distinguishes_stream_direction() {
     let mut guard = 0;
     while mm2s.channel_stall_reason(2) != Some(DmaStall::Backpressure) {
         mm2s.step(&mut mm2s_tile, &mut NeighborTiles::empty(), &mut host_mem);
+        // No routing pass takes the hand-off word: settle the level as a refusing port would.
+        mm2s.settle_egress_backpressure();
         guard += 1;
         assert!(guard < 100, "MM2S fixture never reached backpressure");
     }
@@ -125,6 +127,8 @@ fn dma_read_only_stall_reason_prioritizes_mm2s_memory_starvation() {
     let mut guard = 0;
     while engine.channel_stall_reason(2) != Some(DmaStall::Backpressure) {
         engine.step(&mut tile, &mut NeighborTiles::empty(), &mut host_mem);
+        // No routing pass takes the hand-off word: settle the level as a refusing port would.
+        engine.settle_egress_backpressure();
         guard += 1;
         assert!(guard < 100, "MM2S fixture never reached backpressure");
     }
@@ -142,6 +146,8 @@ fn dma_read_only_stall_reason_prioritizes_mm2s_memory_starvation() {
     engine.channels[2].egress_staging.clear();
     engine.reset_cycle_drain_counters();
     engine.step_with_denied(&[Requester::Mm2s(0)], &mut tile, &mut NeighborTiles::empty(), &mut host_mem);
+    // Settled as after a routing pass: the hand-off was emptied above and nothing refilled it.
+    engine.settle_egress_backpressure();
 
     assert!(
         !engine.channels[2].egress_backpressure,
