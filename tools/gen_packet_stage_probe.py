@@ -92,8 +92,9 @@ STREAM_CYCLES = 20                 # first word to last word of a header + 16 wo
 # Cross-module timer alignment, memory-module stamp plus this = core-module stamp, per backend. Silicon: the
 # earlier packet-gap runs put every MM2S backpressure pulse one cycle before the stall it reports and the
 # first pulse two cycles before the first word, so +1 makes the pulses sit on the stall cycles and at -1.
-# Emulator: its first-word refusal pulse is recorded one cycle before the first word with no shift.
-MEM_TO_CORE = {"hw": 1, "emu": 0}
+# Emulator: the same since its backpressure level is settled after the routing pass (the refused cycle);
+# with it the lock-release-to-first-word and finish columns also read silicon's values (7, -20).
+MEM_TO_CORE = {"hw": 1, "emu": 1}
 MEMMOD_EVENTS = ["DMA_MM2S_0_STREAM_BACKPRESSURE", "DMA_MM2S_1_STREAM_BACKPRESSURE",
                  "DMA_MM2S_0_FINISHED_BD", "DMA_MM2S_1_FINISHED_BD",
                  "DMA_MM2S_0_STALLED_LOCK", "DMA_MM2S_1_STALLED_LOCK", "LOCK_0_REL"]
