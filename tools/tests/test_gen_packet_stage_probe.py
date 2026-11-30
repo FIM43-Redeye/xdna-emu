@@ -359,11 +359,12 @@ def _stream_events(first: int, stalls=(4, 8, 12), words=17, port=1):
     return [Ev(c, 2, 0, f"PORT_RUNNING_{port}") for c in cycles]
 
 
+# Emulator memory-module stamps are shifted by +1 like silicon (MEM_TO_CORE), so the stamps below sit one cycle earlier.
 def test_stream_row_reads_stalls_and_backpressure_slots():
     events = _stream_events(100)
-    events += [Ev(c, 2, 1, "DMA_MM2S_0_STREAM_BACKPRESSURE") for c in (99, 104, 109, 114)]
-    events += [Ev(90, 2, 1, "DMA_MM2S_0_STALLED_LOCK"), Ev(91, 2, 1, "DMA_MM2S_0_STALLED_LOCK"),
-               Ev(95, 2, 1, "DMA_MM2S_0_FINISHED_BD")]
+    events += [Ev(c, 2, 1, "DMA_MM2S_0_STREAM_BACKPRESSURE") for c in (98, 103, 108, 113)]
+    events += [Ev(89, 2, 1, "DMA_MM2S_0_STALLED_LOCK"), Ev(90, 2, 1, "DMA_MM2S_0_STALLED_LOCK"),
+               Ev(94, 2, 1, "DMA_MM2S_0_FINISHED_BD")]
     row = g.stream_row(events, g.case_from_name("hdrop"), "A", backend="emu")
     assert row["seq"] == "r4 g1 r4 g1 r4 g1 r5"
     assert row["stalls"] == [(4, 1), (8, 1), (12, 1)]
@@ -411,9 +412,9 @@ def test_format_table_flags_a_missing_stream_and_edge_matches():
     case = g.case_from_name("t132")
     events = _stream_events(100) + _stream_events(250, stalls=(4, 12), port=2)
     events += [Ev(e.ts, 2, 0, "PORT_RUNNING_0") for e in events] + [Ev(119, 2, 0, "PORT_TLAST_0")]
-    events += [Ev(c, 2, 1, "DMA_MM2S_0_STREAM_BACKPRESSURE") for c in (99, 104, 109, 114)]
-    events += [Ev(c, 2, 1, "DMA_MM2S_1_STREAM_BACKPRESSURE") for c in (254, 263)]
-    events += [Ev(95, 2, 1, "DMA_MM2S_0_FINISHED_BD"), Ev(245, 2, 1, "DMA_MM2S_1_FINISHED_BD")]
+    events += [Ev(c, 2, 1, "DMA_MM2S_0_STREAM_BACKPRESSURE") for c in (98, 103, 108, 113)]
+    events += [Ev(c, 2, 1, "DMA_MM2S_1_STREAM_BACKPRESSURE") for c in (253, 262)]
+    events += [Ev(94, 2, 1, "DMA_MM2S_0_FINISHED_BD"), Ev(244, 2, 1, "DMA_MM2S_1_FINISHED_BD")]
     text = g.format_table([(case, "x.emu", g.case_row(events, case, "emu"))])
     lines = [ln for ln in text.splitlines() if ln.startswith("t132")]
     assert len(lines) == 2 and lines[0].rstrip().endswith("ok")
