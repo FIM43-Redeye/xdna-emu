@@ -1941,6 +1941,135 @@ mod crossing_hold {
     fn a_quiet_switch_holds_a_parked_feeds_restart_one_cycle() {
         assert_eq!(own_restart(true), own_restart(false) + 1);
     }
+
+    /// The own-tile restart of `own_restart`, on the trace clock: the MM2S 0's STREAM_BACKPRESSURE fall (its
+    /// first low cycle after the park, the level held from before the release) counted from the S2MM 0's grant (the first cycle its STALLED_LOCK is low). Both are
+    /// memory-module events, one timer, as in the probes.
+    fn own_restart_backpressure_fall(quiet: bool) -> u64 {
+        use crate::interpreter::state::EventType;
+        let mut array = TileArray::npu1();
+        let mut host = HostMemory::new();
+        array.clock_mut().ungate_all();
+        array
+            .clock_mut()
+            .set_adaptive_abort_period(COL, 2, if quiet { GATED } else { AWAKE });
+        let idx = array.tile_index(COL, 2);
+        array.tiles[idx]
+            .stream_switch
+            .configure_local_route(compute::DMA_SLAVE_START as usize, compute::DMA_MASTER_START as usize);
+        let dma = &mut array.dma_engines[idx];
+        dma.configure_bd(0, BdConfig::simple_1d(0x4000, 256).with_acquire(GO as u8, 1))
+            .unwrap();
+        dma.start_channel(0, 0).unwrap();
+        dma.configure_bd(1, BdConfig::simple_1d(0x400, 256)).unwrap();
+        dma.start_channel(2, 1).unwrap();
+        let mut cycle = 1u64;
+        for _ in 0..200 {
+            array.set_dma_cycle(cycle);
+            array.step_data_movement(&mut host);
+            cycle += 1;
+        }
+        let _ = array.dma_engines[idx].drain_trace_events();
+        array.tiles[idx].locks[GO].value = 1;
+        let mut grant = None;
+        let mut level = std::collections::BTreeMap::new();
+        for _ in 0..100 {
+            array.set_dma_cycle(cycle);
+            array.step_data_movement(&mut host);
+            for (at, e) in array.dma_engines[idx].drain_trace_events() {
+                match e {
+                    EventType::DmaStalledLock { channel: 0, active: false } => grant = grant.or(Some(at)),
+                    EventType::DmaStreamStarvation { channel: 2, active } => {
+                        level.insert(at, active);
+                    }
+                    _ => {}
+                }
+            }
+            cycle += 1;
+        }
+        // As a trace unit records it: the last write of a cycle sets the level.
+        let fall = level.iter().find(|&(_, &active)| !active).map(|(&at, _)| at);
+        fall.expect("the backpressure fell") - grant.expect("the S2MM got its lock")
+    }
+
+    /// sw (18 silicon runs, one timer): the MM2S's backpressure falls at grant + 5 when the switch was awake and
+    /// + 6 when it was quiet: in the cycle the slave port takes the held hand-off word, not the cycle after
+    /// (the level is settled after the routing pass, `settle_egress_backpressure`).
+    #[test]
+    fn an_own_tile_restart_drops_the_mm2s_backpressure_at_grant_plus_5_or_6() {
+        assert_eq!(own_restart_backpressure_fall(false), 5, "awake");
+        assert_eq!(own_restart_backpressure_fall(true), 6, "quiet");
+    }
+
+    /// An MM2S 0 of `row` (2: compute, 1: memtile) streaming into its own tile's S2MM 0, parked on a lock, both
+    /// on a switch left idle past the default abort period: the cycles from the MM2S's START_TASK to the rises of
+    /// its STREAM_BACKPRESSURE as a trace unit records it (the last write of a cycle sets the level).
+    fn own_onset_backpressure_rises(row: u8) -> Vec<u64> {
+        use crate::interpreter::state::EventType;
+        use xdna_archspec::aie2::stream_switch::mem_tile;
+        let mut array = TileArray::npu1();
+        let mut host = HostMemory::new();
+        array.clock_mut().ungate_all();
+        let idx = array.tile_index(COL, row);
+        let (slave, master) = if row == 1 {
+            (mem_tile::DMA_SLAVE_START, mem_tile::DMA_MASTER_START)
+        } else {
+            (compute::DMA_SLAVE_START, compute::DMA_MASTER_START)
+        };
+        array.tiles[idx]
+            .stream_switch
+            .configure_local_route(slave as usize, master as usize);
+        let mm2s0 = array.dma_engines[idx].s2mm_channel_count() as u8;
+        let dma = &mut array.dma_engines[idx];
+        dma.configure_bd(0, BdConfig::simple_1d(0x4000, 4096).with_acquire(GO as u8, 1))
+            .unwrap();
+        dma.start_channel(0, 0).unwrap();
+        dma.configure_bd(1, BdConfig::simple_1d(0x400, 160)).unwrap();
+        let mut cycle = 1u64;
+        for _ in 0..300 {
+            array.set_dma_cycle(cycle);
+            array.step_data_movement(&mut host);
+            cycle += 1;
+        }
+        let _ = array.dma_engines[idx].drain_trace_events();
+        array.set_dma_cycle(cycle);
+        array.dma_engines[idx].start_channel(mm2s0, 1).unwrap();
+        let mut start = None;
+        let mut level = std::collections::BTreeMap::new();
+        for _ in 0..100 {
+            array.set_dma_cycle(cycle);
+            array.step_data_movement(&mut host);
+            for (at, e) in array.dma_engines[idx].drain_trace_events() {
+                match e {
+                    EventType::DmaStartTask { channel } if channel == mm2s0 => start = start.or(Some(at)),
+                    EventType::DmaStreamStarvation { channel, active } if channel == mm2s0 => {
+                        level.insert(at, active);
+                    }
+                    _ => {}
+                }
+            }
+            cycle += 1;
+        }
+        let start = start.expect("the MM2S started");
+        let mut high = false;
+        let mut rises = Vec::new();
+        for (&at, &active) in &level {
+            if active && !high {
+                rises.push(at - start);
+            }
+            high = active;
+        }
+        rises
+    }
+
+    /// onset-ports (prod_own / mem_own, n20 and n40, h1 = h2; one timer): the first word's refusal pulse at
+    /// START_TASK + 15 on a compute tile and + 16 on a memtile, and for 40 words the held onset at + 38 / + 39.
+    /// Both are the cycles the slave port refuses the hand-off word, one before a level read at the next step.
+    #[test]
+    fn an_own_tile_onset_raises_the_mm2s_backpressure_in_the_refused_cycle() {
+        assert_eq!(own_onset_backpressure_rises(2), vec![15, 38], "compute");
+        assert_eq!(own_onset_backpressure_rises(1), vec![16, 39], "memtile");
+    }
 }
 
 // -- A source parked on a full path into a shim S2MM: the drain after the shim's start ---------------------
@@ -2214,18 +2343,37 @@ mod parked_drain {
         assert_eq!(restart_gaps(&awake.beats), Vec::<u64>::new(), "awake: {:?}", awake.beats);
     }
 
+    /// Trace stamp of the memtile's timer minus the compute memory module's for one cycle, both started by one
+    /// broadcast from below the memtile (the probes' timer start): the start reaches row 2 one vertical hop
+    /// after row 1, each module adds its intra-tile offset, and a later start reads earlier. The memtile against
+    /// the row-2 core timer is the measured 0 (`per_hop_vertical` + core offset - memtile offset: the memtile
+    /// North master and the row-2 South slave date one crossing's first word alike); the memory module adds its
+    /// offset against the core.
+    fn memtile_minus_compute_memory_stamp() -> u64 {
+        use xdna_archspec::aie2::timing as bt;
+        let memtile_vs_core = bt::BROADCAST_PER_HOP_VERTICAL as i64
+            + bt::BROADCAST_INTRA_TILE_CORE_OFFSET as i64
+            - bt::BROADCAST_INTRA_TILE_MEMTILE_OFFSET as i64;
+        let memory_vs_core =
+            bt::BROADCAST_INTRA_TILE_MEM_OFFSET as i64 - bt::BROADCAST_INTRA_TILE_CORE_OFFSET as i64;
+        (memtile_vs_core + memory_vs_core) as u64
+    }
+
     /// The memtile North master's first beat after the grant: + 6 with both switches awake, + 7 with one of
     /// them quiet, + 8 with both (silicon, memtile-fed lock probes mq / mr, one value per level in every run):
-    /// the S2MM's pull reaches the memtile one stage a cycle, and each quiet switch holds it once. Open: the
-    /// model restarts the memtile one cycle early; a registered S2MM ingress ready fixes these but puts every
-    /// S2MM finish and the gap's starvation one cycle late (sw, sl, mr, mq), so the same-cycle ready stays.
+    /// the S2MM's pull reaches the memtile one stage a cycle, and each quiet switch holds it once. The silicon
+    /// numbers are a memtile-timer stamp minus a compute-memory-module stamp (the grant), two timers, so the
+    /// model's cycles are read through the same skew: + 5 / + 6 / + 7 native, + 1 between the timers. (Read
+    /// without the skew this looked like a memtile restarting one cycle early; mq on the trace, 1617c52:
+    /// Nf - G 7 / 8 for finish 55 / 56 in all 17 runs, silicon's values.)
     #[test]
-    #[ignore = "open row: the memtile restarts one cycle early (grant + 5 / + 6 / + 7) with the same-cycle S2MM ready"]
     fn the_memtile_restarts_six_seven_or_eight_cycles_after_the_grant() {
-        assert_eq!(lock_held_compute_restart(AWAKE, AWAKE).memtile_beat, 6);
-        assert_eq!(lock_held_compute_restart(QUIET, AWAKE).memtile_beat, 7);
-        assert_eq!(lock_held_compute_restart(AWAKE, QUIET).memtile_beat, 7);
-        assert_eq!(lock_held_compute_restart(QUIET, QUIET).memtile_beat, 8);
+        let skew = memtile_minus_compute_memory_stamp();
+        assert_eq!(skew, 1);
+        assert_eq!(lock_held_compute_restart(AWAKE, AWAKE).memtile_beat + skew, 6);
+        assert_eq!(lock_held_compute_restart(QUIET, AWAKE).memtile_beat + skew, 7);
+        assert_eq!(lock_held_compute_restart(AWAKE, QUIET).memtile_beat + skew, 7);
+        assert_eq!(lock_held_compute_restart(QUIET, QUIET).memtile_beat + skew, 8);
     }
 
     /// Silicon (the same probes): the gap is a STREAM_STARVATION cycle at grant + 8 with only the memtile quiet,
